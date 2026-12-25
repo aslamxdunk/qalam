@@ -286,6 +286,18 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 }
 .suggest button.sel { background: var(--accent); color: var(--accent-text); }
 .suggest .hint { font-family: var(--ui); font-size: 12px; opacity: 0.7; }
+/* Qalam's own predictive text: grey letters after the cursor (floats above the text). */
+.ghost {
+  position: absolute; z-index: 1; pointer-events: none; white-space: pre;
+  font-family: var(--mono); font-size: var(--fs); color: var(--muted); opacity: 0.75;
+}
+/* iPad: suggestions as buttons in the bar above the keyboard */
+.kb-sugs { display: flex; gap: 6px; flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.kb-sugs::-webkit-scrollbar { display: none; }
+.kb-sugs button {
+  flex: none; height: 36px; padding: 0 14px; border-radius: 8px; max-width: 220px; overflow: hidden; text-overflow: ellipsis;
+  background: var(--accent-soft); color: var(--accent); font-family: var(--mono); font-size: 16px; font-weight: 700; white-space: nowrap;
+}
 
 /* ---------------------------------------------------------------- toast */
 .toast {

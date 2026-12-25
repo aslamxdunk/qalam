@@ -6,7 +6,7 @@ import { buildPDF, warmUp } from './pdf.js';
 import { toFDX, fromFDX } from './fdx.js';
 import * as sync from './sync.js';
 
-const APP_VERSION = '1.0.2';
+const APP_VERSION = '1.0.3';
 const $ = (s, r = document) => r.querySelector(s);
 const app = $('#app');
 const editor = $('#editor');
@@ -23,9 +23,15 @@ const isMac = /Mac/.test(navigator.platform) && !isIOS;
 // inside the editor but isn't part of the script, so the coloured text and the cursor drift
 // a line apart. Turn it off; where that setting doesn't exist (iPadOS 17), turning off
 // autocorrect in the editor stops the inline suggestions instead.
-editor.setAttribute('writingsuggestions', 'false');
-if ('writingSuggestions' in editor) editor.writingSuggestions = 'false';
-else if (isIOS) editor.setAttribute('autocorrect', 'off');
+function applyNativePredictions(on) {
+  editor.setAttribute('writingsuggestions', on ? 'true' : 'false');
+  if ('writingSuggestions' in editor) editor.writingSuggestions = on ? 'true' : 'false';
+  else if (isIOS) {
+    if (on) editor.removeAttribute('autocorrect');
+    else editor.setAttribute('autocorrect', 'off');
+  }
+}
+applyNativePredictions(false);
 
 // ---------------------------------------------------------------------------
 // State
@@ -197,6 +203,8 @@ function applySettings() {
   root.style.setProperty('--fs', `${s.fontSize}px`);
   root.style.setProperty('--lh', `${Math.round(s.fontSize * 1.6)}px`);
   app.dataset.colors = s.colors ? 'on' : 'off';
+  // Colour-coding and Safari's own predictive text can't line up together (see above).
+  applyNativePredictions(!s.colors);
 }
 async function saveSettings() {
   applySettings();
@@ -819,6 +827,7 @@ function runTypeset() {
   clearTimeout(typesetTimer);
   const fresh = state.parsed && state.parsedLines === allLines() && state.parsedCaret === state.caretLine;
   state.ts = typeset(editor.value, layoutOptions(true), fresh ? state.parsed : null);
+  state.vocab = buildVocab(editor.value);
   updateStats();
   if (state.preview) {
     renderPages();
@@ -957,7 +966,7 @@ document.addEventListener('selectionchange', () => {
 editor.addEventListener('scroll', () => {
   syncOverlayScroll();
   watchScroll();
-  if (!suggestEl.hidden) positionSuggestions();
+  if (state.sugs.length) positionSuggestions();
 });
 
 function handleEnter(e) {
@@ -1103,8 +1112,8 @@ function wrapSelection(marker) {
 editor.addEventListener('keydown', (e) => {
   if (e.isComposing) return;
   const mod = e.metaKey || e.ctrlKey;
-  if (!suggestEl.hidden && state.sugs.length) {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+  if (state.sugs.length) {
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !suggestEl.hidden) {
       e.preventDefault();
       const n = state.sugs.length;
       state.sugIdx = (state.sugIdx + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
@@ -1115,6 +1124,11 @@ editor.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
       dismissSuggestions();
+      return;
+    }
+    if (e.key === 'ArrowRight' && !e.shiftKey && !mod && !ghostEl.hidden && editor.selectionStart === lineInfo().end) {
+      e.preventDefault();
+      acceptSuggestion(state.sugs[state.sugIdx]);
       return;
     }
   }
@@ -1159,38 +1173,137 @@ editor.addEventListener('blur', () => {
 // ---------------------------------------------------------------------------
 const SCENE_PREFIX_RE = /^(\.(?=[^.\s])|(?:INT\.?\/EXT|INT\/EXT|EXT\.?\/INT|I\/E|INT|EXT|EST)(?:\.\s*|\s+))/i;
 
+// Qalam draws its own predictions (the grey text after the cursor, the list, and the
+// buttons above the iPad keyboard), so they always line up with the coloured text.
+const TRANSITIONS = ['CUT TO:', 'FADE OUT.', 'FADE TO BLACK.', 'DISSOLVE TO:', 'SMASH CUT TO:', 'MATCH CUT TO:', 'JUMP CUT TO:', 'FADE IN:'];
+const EXTENSIONS = ['(V.O.)', '(O.S.)', "(CONT'D)", '(O.C.)', '(ON PHONE)'];
+const LETTER = /[\p{L}\p{M}'’-]/u;
+
+function titleCase(s) {
+  return s.toLowerCase().replace(/(^|[\s\-(/])(\p{Ll})/gu, (m, a, b) => a + b.toUpperCase());
+}
+// Give a candidate the same capitalisation as what you've typed so far.
+function matchCase(candidate, typed) {
+  if (typed.length >= 2 && typed === typed.toUpperCase() && /\p{Lu}/u.test(typed)) return candidate.toUpperCase();
+  if (/^\p{Lu}/u.test(typed)) return /\p{Ll}/u.test(candidate) ? candidate : titleCase(candidate);
+  return candidate;
+}
+// Words you've used in this script (4+ letters), for completing longer words.
+function buildVocab(text) {
+  const counts = new Map();
+  for (const m of text.matchAll(/\p{L}[\p{L}\p{M}'’-]{3,}/gu)) {
+    const w = m[0];
+    const key = w.toLowerCase();
+    const e = counts.get(key);
+    if (e) {
+      e.count++;
+      e.forms.set(w, (e.forms.get(w) || 0) + 1);
+    } else counts.set(key, { count: 1, forms: new Map([[w, 1]]) });
+  }
+  const out = [];
+  for (const [key, e] of counts) {
+    if (e.count < 2) continue;
+    let form = key;
+    let best = 0;
+    for (const [f, c] of e.forms) if (c > best || (c === best && f < form)) { form = f; best = c; }
+    out.push({ key, form, count: e.count });
+  }
+  return out.sort((a, b) => b.count - a.count);
+}
+
 function computeSuggestions() {
   if (!state.parsed || editor.selectionStart !== editor.selectionEnd) return [];
   const info = lineInfo();
   const caret = editor.selectionStart;
-  if (caret !== info.end || !prevBlank(info.idx) || isInTitlePage(info.idx)) return [];
-  const line = info.text;
+  if (isInTitlePage(info.idx)) return [];
+  const v = editor.value;
+  const atLineEnd = caret === info.end;
+  const nextCh = v[caret] || '';
+  if (nextCh && LETTER.test(nextCh)) return []; // only at the end of a word
+  const before = v.slice(info.start, caret);
   const ranked = (map) => [...map.entries()].sort((a, b) => b[1] - a[1]).map((x) => x[0]);
+  const pb = prevBlank(info.idx);
+  const out = [];
+  const add = (label, from, text, extra = {}) => {
+    if (out.length < 6 && !out.some((o) => o.text === text)) out.push({ label, from, text, ...extra });
+  };
 
-  const m = line.match(SCENE_PREFIX_RE);
+  // 1. Scene headings: locations, then time of day after " - ".
+  const m = atLineEnd && pb ? before.match(SCENE_PREFIX_RE) : null;
   if (m && state.cueModeLine !== info.idx) {
-    const rest = line.slice(m[0].length);
+    const rest = before.slice(m[0].length);
     const dash = rest.search(/\s+[-–—]\s*[^-–—]*$/);
     if (dash >= 0) {
       const part = rest.slice(dash).replace(/^\s+[-–—]\s*/, '');
       const from = info.start + m[0].length + dash;
       const q = part.toUpperCase();
-      return TIMES_OF_DAY.filter((t) => t.startsWith(q) && t !== q).slice(0, 7)
-        .map((t) => ({ label: t, from, text: ` - ${t}` }));
+      for (const t of TIMES_OF_DAY) if (t.startsWith(q) && t !== q) add(t, from, ` - ${t}`);
+      return out;
     }
     const q = rest.toUpperCase();
-    return ranked(state.parsed.locations).filter((l) => l.startsWith(q) && l !== q).slice(0, 7)
-      .map((l) => ({ label: l, from: info.start + m[0].length, text: `${l} - `, chain: true }));
+    for (const l of ranked(state.parsed.locations)) if (l.startsWith(q) && l !== q) add(l, info.start + m[0].length, `${l} - `, { chain: true });
+    return out;
   }
+
+  // 2. A line on its own after a blank line: character names, extensions, transitions.
   const cueMode = state.cueModeLine === info.idx;
-  const at = line.startsWith('@');
-  const typed = at ? line.slice(1) : line;
-  const looksLikeCue = cueMode || at || (typed.length >= 2 && isCueText(typed) && !SCENE_START.test(typed));
-  if (!looksLikeCue) return [];
-  const q = typed.toUpperCase();
-  return ranked(state.parsed.characters).filter((n) => n.startsWith(q) && n !== q).slice(0, 7)
-    .map((n) => ({ label: n, from: info.start + (at ? 1 : 0), text: n }));
+  if (atLineEnd && (pb || cueMode) && !SPECIAL_START.test(before.replace(/^@/, ''))) {
+    const ext = before.match(/^(@?[^()]*?\S)\s*(\([^()]*)$/);
+    if (ext && state.parsed.characters.has(speakerNameOf(ext[1]))) {
+      const typed = ext[2].toUpperCase();
+      const from = info.start + before.length - ext[2].length;
+      for (const e of EXTENSIONS) if (e.startsWith(typed) && e !== typed) add(e, from, e);
+      if (out.length) return out;
+    }
+    const at = before.startsWith('@');
+    const typed = at ? before.slice(1) : before;
+    if ((typed || cueMode) && /^[\p{L}\p{M} .'’-]*$/u.test(typed)) {
+      const q = typed.toUpperCase();
+      for (const n of ranked(state.parsed.characters)) {
+        if (n.startsWith(q) && n !== q) {
+          const text = cueMode || at ? n : matchCase(n, typed);
+          add(text, info.start + (at ? 1 : 0), text); // show exactly what will be filled in
+        }
+      }
+      if (typed.length >= 2 && typed === q && !cueMode) {
+        for (const t of TRANSITIONS) if (t.startsWith(q) && t !== q) add(t, info.start, t);
+      }
+      if (out.length || cueMode) return out;
+    }
+  }
+
+  // 3. Any word: character names (when you type a capital), then words from this script.
+  let ws = before.length;
+  while (ws > 0 && LETTER.test(before[ws - 1])) ws--;
+  const word = before.slice(ws);
+  if (word.length < 2 || !/^\p{L}/u.test(word)) return out;
+  const from = info.start + ws;
+  const lw = word.toLowerCase();
+  if (/^\p{Lu}/u.test(word)) {
+    const names = new Set();
+    for (const n of ranked(state.parsed.characters)) for (const part of n.split(/\s+/)) if (part.length > 2) names.add(part);
+    for (const n of names) if (n.toLowerCase().startsWith(lw) && n.length > word.length) add(matchCase(n, word), from, matchCase(n, word));
+  }
+  if (word.length >= 3) {
+    for (const e of state.vocab || []) {
+      if (e.key.length >= 6 && e.key.length >= word.length + 2 && e.key.startsWith(lw)) {
+        const text = /^\p{Lu}/u.test(e.form) && !/^\p{Lu}/u.test(word) ? e.form : matchCase(e.form, word);
+        add(text, from, text);
+      }
+    }
+  }
+  return out.slice(0, 4);
 }
+const speakerNameOf = (cue) => cue.replace(/^@/, '').replace(/\(.*?\)/g, '').replace(/\^\s*$/, '').trim().toUpperCase();
+
+// The part of a suggestion still to come (shown in grey after the cursor).
+function ghostOf(s) {
+  if (!s) return '';
+  const typed = editor.value.slice(s.from, editor.selectionStart);
+  return s.text.toLowerCase().startsWith(typed.toLowerCase()) ? s.text.slice(typed.length) : '';
+}
+// With colour-coding off, Safari shows its own grey predictions; don't draw a second set.
+const showGhost = () => state.settings.colors;
 
 function updateSuggestions(force = false) {
   if (document.activeElement !== editor) return hideSuggestions();
@@ -1198,7 +1311,7 @@ function updateSuggestions(force = false) {
   if (!force && state.sugDismissed === key) return hideSuggestions();
   if (force) state.sugDismissed = '';
   const list = computeSuggestions();
-  const same = list.length === state.sugs.length && list.every((s, i) => s.label === state.sugs[i].label);
+  const same = list.length === state.sugs.length && list.every((s, i) => s.text === state.sugs[i].text);
   state.sugs = list;
   if (!same) {
     state.sugIdx = 0;
@@ -1207,21 +1320,42 @@ function updateSuggestions(force = false) {
   if (!list.length) return hideSuggestions();
   renderSuggestions();
 }
+
+const ghostEl = h('span', { class: 'ghost', 'aria-hidden': 'true' });
+$('#hl').append(ghostEl);
+const kbSugs = $('#kbSugs');
+
 function renderSuggestions() {
-  suggestEl.replaceChildren(
-    ...state.sugs.map((s, i) => {
-      const b = h('button', { class: i === state.sugIdx ? 'sel' : '', role: 'option', 'aria-selected': String(i === state.sugIdx) },
-        h('span', { text: s.label }), i === state.sugIdx && !isTouch ? h('span', { class: 'hint', text: 'Tab' }) : null);
-      const pick = (e) => {
-        e.preventDefault();
-        acceptSuggestion(s);
-      };
-      b.addEventListener('mousedown', pick);
-      b.addEventListener('touchstart', pick, { passive: false });
+  const pickHandler = (s) => (e) => {
+    e.preventDefault();
+    acceptSuggestion(s);
+  };
+  if (isTouch) {
+    // iPad: big buttons in the bar above the keyboard.
+    kbSugs.replaceChildren(...state.sugs.slice(0, 3).map((s) => {
+      const b = h('button', { text: s.label });
+      b.addEventListener('touchstart', pickHandler(s), { passive: false });
+      b.addEventListener('mousedown', pickHandler(s));
       return b;
-    }),
-  );
-  suggestEl.hidden = false;
+    }));
+    kbSugs.hidden = false;
+    $('#kbTag').hidden = true;
+    suggestEl.hidden = true;
+  } else if (state.sugs.length > 1 || !showGhost() || !ghostOf(state.sugs[0])) {
+    // Mac: a short list when there's a choice; a single match is just the grey text.
+    suggestEl.replaceChildren(
+      ...state.sugs.map((s, i) => {
+        const b = h('button', { class: i === state.sugIdx ? 'sel' : '', role: 'option', 'aria-selected': String(i === state.sugIdx) },
+          h('span', { text: s.label }), i === state.sugIdx ? h('span', { class: 'hint', text: 'Tab' }) : null);
+        b.addEventListener('mousedown', pickHandler(s));
+        b.addEventListener('touchstart', pickHandler(s), { passive: false });
+        return b;
+      }),
+    );
+    suggestEl.hidden = false;
+  } else {
+    suggestEl.hidden = true;
+  }
   positionSuggestions();
 }
 function caretRect() {
@@ -1249,6 +1383,21 @@ function caretRect() {
 function positionSuggestions() {
   const r = caretRect();
   if (!r) return hideSuggestions();
+  // Grey text right after the cursor. It floats above the text, so it never changes how lines wrap.
+  const ghost = showGhost() ? ghostOf(state.sugs[state.sugIdx]) : '';
+  const line = hlInner.children[lineInfo().idx];
+  if (ghost && line && !/[֐-ࣿיִ-﷿ﹰ-﻿]/.test(line.textContent)) {
+    const box = $('#hl').getBoundingClientRect();
+    ghostEl.textContent = ghost;
+    ghostEl.style.fontWeight = getComputedStyle(line).fontWeight;
+    ghostEl.style.left = `${r.left - box.left}px`;
+    ghostEl.style.top = `${r.top - box.top}px`;
+    ghostEl.style.lineHeight = `${r.height}px`;
+    ghostEl.hidden = false;
+  } else {
+    ghostEl.hidden = true;
+  }
+  if (suggestEl.hidden) return;
   const pop = suggestEl.getBoundingClientRect();
   const vvH = window.visualViewport ? window.visualViewport.height : window.innerHeight;
   const kb = app.classList.contains('has-kbbar') ? 50 : 0;
@@ -1260,6 +1409,12 @@ function positionSuggestions() {
 }
 function hideSuggestions() {
   suggestEl.hidden = true;
+  ghostEl.hidden = true;
+  if (!kbSugs.hidden) {
+    kbSugs.hidden = true;
+    kbSugs.replaceChildren();
+    $('#kbTag').hidden = false;
+  }
   state.sugs = [];
 }
 function dismissSuggestions() {
@@ -1788,7 +1943,7 @@ async function openSettings() {
         segmented([['auto', 'Auto'], ['light', 'Light'], ['dark', 'Dark']], s.theme, (v) => { s.theme = v; saveSettings(); })),
       h('div', { class: 'item' }, h('span', { class: 'grow', text: 'Text size' }),
         segmented([[15, 'S'], [17, 'M'], [19, 'L'], [22, 'XL']], s.fontSize, (v) => { s.fontSize = v; saveSettings(); requestAnimationFrame(syncOverlayWidth); })),
-      switchRow('Color-code elements', 'Scene headings, characters and notes get their own colors.', 'colors'),
+      switchRow('Color-code elements', 'Scene headings, characters and notes get their own colors. Turn this off to use Safari’s own predictive text instead of Qalam’s.', 'colors'),
     ),
     h('div', { class: 'group-label', text: 'Writing' }),
     h('div', { class: 'group' },
@@ -2288,11 +2443,15 @@ function openHelp() {
       ${row('Force an element', '<code>!</code> action, <code>@</code> character, <code>.</code> scene heading')}
       ${row('Title page', 'More › Title Page, or type <code>Title:</code>, <code>Author:</code> at the very top.')}
     </table></div>
+    <div class="group-label">Predictive text</div>
+    <div class="group"><div class="item"><span class="grow">As you type, Qalam suggests character names (in any case: “Am” → Amina), names in the middle of a sentence, locations and times of day, transitions, (V.O.) and (O.S.), and longer words you’ve already used. On iPad, tap a suggestion in the bar above the keyboard. Prefer Safari’s own predictive text? Turn off Color-code elements in Settings.</span></div></div>
     <div class="group-label">Arabic and Urdu</div>
     <div class="group"><div class="item"><span class="grow">Type Arabic or Urdu anywhere. Each line runs right to left on its own, in the editor, the pages and the PDF. Arabic script has no capitals, so start a character name with <code>@</code>: <code>@أمينة</code></span></div></div>
     <div class="group-label">Keys</div>
     <div class="group"><table class="cheat">
-      ${row(k('Tab'), 'Change element: empty line → character → INT. → EXT. Under a name: add a (parenthetical). Accepts a suggestion.')}
+      ${row(k('Tab'), 'Accept the grey suggestion. Otherwise change element: empty line → character → INT. → EXT.; under a name, add a (parenthetical).')}
+      ${row(k('→'), 'At the end of a line: accept the grey suggestion.')}
+      ${row(k('Esc'), 'Hide suggestions.')}
       ${row(k('Return'), 'Adds the right spacing for the next element.')}
       ${row(`${k('Shift')} ${k('Return')}`, 'A plain new line.')}
       ${row(`${k('⌘')} ${k('B')} ${k('I')} ${k('U')}`, 'Bold, italic, underline.')}
@@ -2360,12 +2519,12 @@ function setupViewport() {
     place();
     syncOverlayWidth();
     updateZoom();
-    if (!suggestEl.hidden) positionSuggestions();
+    if (state.sugs.length) positionSuggestions();
   };
   if (vv) {
     vv.addEventListener('resize', update);
     vv.addEventListener('scroll', () => {
-      if (place() && !suggestEl.hidden) positionSuggestions();
+      if (place() && state.sugs.length) positionSuggestions();
     });
   }
   window.addEventListener('resize', update);
