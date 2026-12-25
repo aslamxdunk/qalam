@@ -64,7 +64,7 @@
         <button class="icon-btn" id="sidebarBtn" aria-label="Show or hide scripts" title="Scripts (⌘\)"><svg><use href="#i-sidebar"/></svg></button>
         <div class="doc-meta">
           <button id="docTitle" class="doc-title" title="Rename">Untitled</button>
-          <div id="docStats" class="doc-stats"></div>
+          <div class="doc-sub"><span id="docStats" class="doc-stats"></span><span id="elementTag" class="element-tag" aria-live="polite"></span></div>
         </div>
         <div class="top-actions">
           <button class="icon-btn" id="scenesBtn" aria-label="Scenes and characters" title="Scenes"><svg><use href="#i-list"/></svg></button>
@@ -91,7 +91,6 @@
             <div class="hl" id="hl" aria-hidden="true"><div class="hl-inner" id="hlInner"></div></div>
             <textarea id="editor" spellcheck="true" autocapitalize="sentences" autocomplete="off" aria-label="Script text" placeholder="Start with a scene heading, like INT. KITCHEN - NIGHT"></textarea>
           </div>
-          <div class="element-tag" id="elementTag" aria-live="polite"></div>
         </section>
         <section class="preview-pane" id="previewPane" aria-label="Formatted pages">
           <div class="pages" id="pages"></div>

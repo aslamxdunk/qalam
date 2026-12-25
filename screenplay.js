@@ -95,8 +95,21 @@ export function splitHeading(text) {
 const ESC_STAR = '';
 const ESC_UNDER = '';
 
+// map[i] is the index in `text` that plain[i] came from; it lets a tap on the
+// formatted pages put the cursor on the exact letter in the editor.
 export function parseInline(text) {
-  const src = text.replace(/\\\*/g, ESC_STAR).replace(/\\_/g, ESC_UNDER);
+  let src = '';
+  const srcToText = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\' && (text[i + 1] === '*' || text[i + 1] === '_')) {
+      src += text[i + 1] === '*' ? ESC_STAR : ESC_UNDER;
+      srcToText.push(i + 1);
+      i++;
+    } else {
+      src += text[i];
+      srcToText.push(i);
+    }
+  }
   const parts = src.split(/(\*\*\*|\*\*|\*|_)/);
   const isMarker = (p) => p === '***' || p === '**' || p === '*' || p === '_';
   const pair = new Array(parts.length).fill(-1);
@@ -112,20 +125,27 @@ export function parseInline(text) {
   }
   let plain = '';
   const styles = [];
+  const map = [];
   let cur = 0;
+  let off = 0;
   const bit = { '***': 3, '**': 1, '*': 2, _: 4 };
   for (let k = 0; k < parts.length; k++) {
     const p = parts[k];
     if (isMarker(p) && pair[k] !== -1) {
       cur ^= bit[p];
+      off += p.length;
       continue;
     }
-    for (const ch of p) {
+    // One entry per UTF-16 unit, so styles stay aligned after emoji.
+    for (let j = 0; j < p.length; j++) {
+      const ch = p[j];
       plain += ch === ESC_STAR ? '*' : ch === ESC_UNDER ? '_' : ch;
       styles.push(cur);
+      map.push(srcToText[off + j]);
     }
+    off += p.length;
   }
-  return { plain, styles };
+  return { plain, styles, map };
 }
 
 export function stripInline(text) {
@@ -307,18 +327,35 @@ export function parse(source, opts = {}) {
           j++;
           continue;
         }
-        if (lt.startsWith('(') ) {
-          // Parenthetical, possibly spanning lines until ')'
-          let paren = lt;
-          setType(j, 'paren');
-          while (!paren.endsWith(')') && j + 1 < body.length && !isBlank(body[j + 1].text)) {
-            j++;
-            paren += ' ' + body[j].text.trim();
+        if (lt.startsWith('(')) {
+          // A parenthetical is a whole line in brackets: "(quietly)".
+          if (lt.endsWith(')')) {
+            content.push({ type: 'paren', text: lt, src: lsrc });
             setType(j, 'paren');
+            j++;
+            continue;
           }
-          content.push({ type: 'paren', text: paren, src: lsrc });
-          j++;
-          continue;
+          // It may wrap onto the next lines, but must close within three lines.
+          // Otherwise (e.g. "(beat) Then she..."), the line is dialogue.
+          if (!lt.includes(')')) {
+            let end = -1;
+            for (let k = j + 1; k < Math.min(body.length, j + 4); k++) {
+              const nt = body[k].text.trim();
+              if (isBlank(body[k].text) || nt.startsWith('(')) break;
+              if (nt.includes(')')) {
+                if (nt.endsWith(')') && !nt.includes('(')) end = k;
+                break;
+              }
+            }
+            if (end !== -1) {
+              for (let k = j; k <= end; k++) {
+                content.push({ type: 'paren', text: body[k].text.trim(), src: body[k].src, cont: k > j });
+                setType(k, 'paren');
+              }
+              j = end + 1;
+              continue;
+            }
+          }
         }
         const lyric = lt.startsWith('~');
         if (lyric) lt = lt.slice(1).trim();
@@ -414,7 +451,9 @@ function toRuns(plain, styles, s, e, extra = 0) {
   return runs;
 }
 
-const SENT_END = /[.?!…:;"”'’)\]—–\-۔؟،]$/;
+// Where a page may break a speech or paragraph. A hyphen alone (a word wrapped
+// at "well-") is not a sentence end; an interruption "--" is.
+const SENT_END = /(--|[.?!…:;"”'’)\]—–۔؟،])$/;
 
 // Right-to-left scripts (Arabic, Urdu, Persian, Hebrew).
 const RTL_CHAR = /[֐-ࣿיִ-﷿ﹰ-﻿]/;
@@ -468,7 +507,8 @@ const withRows = (lines) => lines.map((l, row) => ({ ...l, row }));
 function dialogueColumn(tok, fmt, cueText) {
   const lines = wrapText(cueText, fmt.character, 'character', tok.src);
   for (const c of tok.content) {
-    if (c.type === 'paren') lines.push(...wrapText(c.text, fmt.paren, 'paren', c.src));
+    // Continuation lines of a wrapped parenthetical sit one character in, under the text after "(".
+    if (c.type === 'paren') lines.push(...wrapText(c.text, c.cont ? { ...fmt.paren, x: fmt.paren.x + CHAR } : fmt.paren, 'paren', c.src));
     else if (c.text === '') lines.push({ type: 'dialogue', x: fmt.dialogue.x, runs: [], src: c.src, sentEnd: true });
     else lines.push(...wrapText(c.text, fmt.dialogue, 'dialogue', c.src, c.lyric ? 2 : 0));
   }

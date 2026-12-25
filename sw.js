@@ -2,7 +2,7 @@
 // Every file the app needs is stored on the device at install time.
 // When you publish changes, bump VERSION so devices pick up the new files.
 
-const VERSION = 'qalam-v1.0.0';
+const VERSION = 'qalam-v1.0.1';
 // On your own computer (localhost) files are fetched fresh first, so edits show at once.
 const DEV = ['localhost', '127.0.0.1'].includes(self.location.hostname);
 const ASSETS = [

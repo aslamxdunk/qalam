@@ -1,12 +1,12 @@
 // app.js — Qalam's interface: script list, editor, pages, export, versions, sync.
 
-import { typeset, parse, isCueText, isSceneHeadingText, splitHeading, TIMES_OF_DAY, lineTop, stripInline, PAGE } from './screenplay.js';
+import { typeset, parse, parseInline, isCueText, isSceneHeadingText, TIMES_OF_DAY, lineTop, stripInline, PAGE } from './screenplay.js';
 import * as db from './db.js';
 import { buildPDF, warmUp } from './pdf.js';
 import { toFDX, fromFDX } from './fdx.js';
 import * as sync from './sync.js';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 const $ = (s, r = document) => r.querySelector(s);
 const app = $('#app');
 const editor = $('#editor');
@@ -239,6 +239,12 @@ function aliveScripts() {
 async function openScript(id, { focus = !isTouch } = {}) {
   const s = state.scripts.get(id);
   if (!s) return;
+  if (state.current && state.current.id === id) {
+    // Already open: keep the cursor, scroll position and undo history.
+    if (window.innerWidth < 900) setSidebar(false);
+    if (focus) editor.focus({ preventScroll: true });
+    return;
+  }
   if (state.current && state.current.id !== id) {
     rememberView();
     await saveNow();
@@ -646,7 +652,10 @@ function syncOverlayScroll() {
   hlInner.style.transform = `translateY(${-editor.scrollTop}px)`;
 }
 function syncOverlayWidth() {
-  hlInner.style.width = `${editor.clientWidth}px`;
+  // Use the editor's exact (fractional) width minus any scrollbar. clientWidth alone is
+  // rounded to whole pixels, which can make a line that just fits wrap in the colour layer.
+  const scrollbar = editor.offsetWidth - editor.clientWidth;
+  hlInner.style.width = `${Math.max(0, editor.getBoundingClientRect().width - scrollbar)}px`;
 }
 
 function elementLabel() {
@@ -661,7 +670,7 @@ function elementLabel() {
 }
 function updateElementTag() {
   const label = elementLabel();
-  $('#elementTag').textContent = label;
+  $('#elementTag').textContent = document.activeElement === editor ? label : '';
   $('#kbTag').textContent = label;
 }
 
@@ -686,6 +695,7 @@ function runTypeset() {
 function refresh({ now = false } = {}) {
   reparse();
   renderOverlay();
+  syncOverlayScroll(); // typing can scroll the editor before its scroll event arrives
   updateElementTag();
   if (now) {
     scheduleTypeset.cancel();
@@ -832,17 +842,27 @@ function handleEnter(e) {
   }
   if (isInTitlePage(idx)) return false;
   const types = state.parsed.lineTypes;
+  const type = types[idx];
   const pb = prevBlank(idx);
   const cueMode = state.cueModeLine === idx;
+  // Inside a paragraph or speech (text continues on the next line), Return just
+  // starts a new line; at the end of one it also adds the blank line after it.
+  const nextHasText = idx + 1 < allLines().length && !isBlankLine(idx + 1);
+  const gap = nextHasText ? '\n' : '\n\n';
 
-  if (pb && isSceneHeadingText(t) && !cueMode) {
-    if (state.settings.autoCaps && t !== t.toUpperCase()) insertText(info.text.toUpperCase(), info.start, info.end);
-    insertText('\n\n');
+  if (!cueMode && ['note', 'boneyard', 'section', 'synopsis', 'page_break', 'centered', 'transition'].includes(type)) {
+    insertText(gap);
     return true;
   }
-  const known = state.parsed.characters.has(t.replace(/^@/, '').replace(/\(.*?\)/g, '').trim().toUpperCase());
-  if (cueMode || (pb && (isCueText(t) || (known && state.settings.autoCaps)) && !/TO:$/.test(t))) {
-    if (!isCueText(t)) {
+  if (pb && isSceneHeadingText(t) && !cueMode) {
+    if (state.settings.autoCaps && t !== t.toUpperCase()) insertText(info.text.toUpperCase(), info.start, info.end);
+    insertText(gap);
+    return true;
+  }
+  const name = t.replace(/^@/, '').replace(/\^\s*$/, '').replace(/\(.*?\)/g, '').trim().toUpperCase();
+  const known = state.settings.autoCaps && !SPECIAL_START.test(t) && state.parsed.characters.has(name);
+  if (cueMode || (pb && (t.startsWith('@') || couldBeCue(t) || known))) {
+    if (!t.startsWith('@') && !isCueText(t)) {
       // Scripts without capital letters (Arabic, Urdu) mark a name with @; others are capitalised.
       const hasCase = /[\p{Lu}\p{Ll}]/u.test(t);
       if (hasCase) insertText(info.text.toUpperCase(), info.start, info.end);
@@ -852,16 +872,21 @@ function handleEnter(e) {
     insertText('\n');
     return true;
   }
-  const type = types[idx];
   if (type === 'character' || type === 'paren') {
     insertText('\n');
     return true;
   }
-  if (['dialogue', 'action', 'transition', 'centered', 'lyric', 'section', 'synopsis', 'scene', 'page_break'].includes(type)) {
-    insertText('\n\n');
+  if (['dialogue', 'action', 'lyric', 'scene'].includes(type)) {
+    insertText(gap);
     return true;
   }
   return false;
+}
+
+// Lines that start with Fountain markers are never character names.
+const SPECIAL_START = /^[!>.#=~[/]/;
+function couldBeCue(t) {
+  return !SPECIAL_START.test(t) && !/TO:$/.test(t) && !/<$/.test(t) && isCueText(t);
 }
 
 function handleTab(shift = false) {
@@ -920,7 +945,7 @@ function handleTab(shift = false) {
     updateSuggestions(true);
     return;
   }
-  if (!shift && prevBlank(idx) && !isSceneHeadingText(t) && !isCueText(t)) {
+  if (!shift && prevBlank(idx) && types[idx] === 'action' && !SPECIAL_START.test(t) && !isSceneHeadingText(t) && !isCueText(t)) {
     // Turn this line into a character cue.
     insertText(text.toUpperCase(), info.start, info.end);
     state.cueModeLine = idx;
@@ -972,6 +997,7 @@ editor.addEventListener('keydown', (e) => {
 });
 
 editor.addEventListener('focus', () => {
+  updateElementTag();
   if (isTouch) {
     app.classList.add('has-kbbar');
     $('#kbbar').hidden = false;
@@ -980,6 +1006,7 @@ editor.addEventListener('focus', () => {
 editor.addEventListener('blur', () => {
   setTimeout(() => {
     if (document.activeElement !== editor) {
+      updateElementTag();
       app.classList.remove('has-kbbar');
       $('#kbbar').hidden = true;
       hideSuggestions();
@@ -1208,12 +1235,61 @@ function revealInPreview(lineIdx) {
     previewPane.scrollTop += r.top - pr.top - pr.height / 3;
   }
 }
+// Tapping the pages puts the cursor on the letter you tapped, in the editor.
 pagesEl.addEventListener('click', (e) => {
   const ln = e.target.closest('.ln[data-src]');
   if (!ln) return;
   const src = +ln.dataset.src;
-  if (src >= 0) jumpToLine(src, { focus: true });
+  if (src < 0) return;
+  const offset = textOffsetAtPoint(ln, e.clientX, e.clientY);
+  jumpToLine(src, { focus: true, col: offset == null ? 0 : sourceColumn(src, ln, offset) });
 });
+
+// Character offset inside `el` at a screen point (or null).
+function textOffsetAtPoint(el, x, y) {
+  let node = null;
+  let offset = 0;
+  if (document.caretPositionFromPoint) {
+    const p = document.caretPositionFromPoint(x, y);
+    if (p) { node = p.offsetNode; offset = p.offset; }
+  } else if (document.caretRangeFromPoint) {
+    const r = document.caretRangeFromPoint(x, y);
+    if (r) { node = r.startContainer; offset = r.startOffset; }
+  }
+  if (!node || !el.contains(node)) return null;
+  if (node.nodeType !== Node.TEXT_NODE) return node === el && offset > 0 ? el.textContent.length : 0;
+  let total = 0;
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+    if (t === node) return total + offset;
+    total += t.length;
+  }
+  return null;
+}
+
+// Map an offset in a printed line back to a column in the source line. The printed
+// line is part of the source line with markup removed (and maybe capitalised or
+// wrapped), so find it in the marked-up source and translate the position.
+function sourceColumn(src, ln, offset) {
+  const raw = allLines()[src] || '';
+  const { plain, map } = parseInline(raw);
+  const hay = plain.toUpperCase();
+  const needle = ln.textContent.toUpperCase();
+  if (!needle.trim()) return 0;
+  // Where this printed line should start: after the earlier printed lines of the same source line.
+  let expected = 0;
+  for (const p of pagesEl.querySelectorAll(`.ln[data-src="${src}"]`)) {
+    if (p === ln) break;
+    if (hay.includes(p.textContent.toUpperCase())) expected += p.textContent.length;
+  }
+  let best = -1;
+  for (let i = hay.indexOf(needle); i !== -1; i = hay.indexOf(needle, i + 1)) {
+    if (best === -1 || Math.abs(i - expected) < Math.abs(best - expected)) best = i;
+  }
+  if (best === -1) return Math.min(offset, raw.length); // e.g. an added (CONT'D)
+  const k = best + offset;
+  return k >= plain.length ? raw.length : map[k];
+}
 
 function setPreview(on, { remember = true } = {}) {
   state.preview = on;
@@ -1225,7 +1301,7 @@ function setPreview(on, { remember = true } = {}) {
     runTypeset();
   }
 }
-function jumpToLine(idx, { focus = !isTouch } = {}) {
+function jumpToLine(idx, { focus = !isTouch, col = 0 } = {}) {
   const v = editor.value;
   let pos = 0;
   for (let i = 0; i < idx; i++) {
@@ -1233,6 +1309,8 @@ function jumpToLine(idx, { focus = !isTouch } = {}) {
     if (n === -1) break;
     pos = n + 1;
   }
+  const lineEnd = v.indexOf('\n', pos);
+  pos = Math.min(pos + Math.max(0, col), lineEnd === -1 ? v.length : lineEnd);
   if (state.preview && window.innerWidth < 1000) setPreview(false);
   if (focus) editor.focus({ preventScroll: true });
   setSelection(pos, pos);
@@ -1440,10 +1518,13 @@ function menu(anchor, items) {
   const r = anchor.getBoundingClientRect();
   const bw = box.offsetWidth;
   const bh = box.offsetHeight;
+  const vv = window.visualViewport;
+  const visTop = vv ? vv.offsetTop : 0;
+  const visBottom = visTop + (vv ? vv.height : window.innerHeight);
   let left = r.right - bw;
   if (left < 8) left = Math.min(r.left, window.innerWidth - bw - 8);
   let top = r.bottom + 6;
-  if (top + bh > window.innerHeight - 8) top = Math.max(8, r.top - bh - 6);
+  if (top + bh > visBottom - 8) top = Math.max(visTop + 8, r.top - bh - 6);
   box.style.left = `${Math.max(8, left)}px`;
   box.style.top = `${top}px`;
   const first = box.querySelector('button');
@@ -1715,7 +1796,7 @@ window.addEventListener('online', () => runSync());
 // ---------------------------------------------------------------------------
 // Export & import
 // ---------------------------------------------------------------------------
-function deliverFile(blob, filename, { title = 'Ready', sheetBody = null } = {}) {
+function deliverFile(blob, filename, { title = 'Ready', sheetBody = null, onSaved = null } = {}) {
   const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
   const canShare = !!(navigator.canShare && navigator.canShare({ files: [file] }));
   const body = sheetBody || h('div');
@@ -1725,6 +1806,7 @@ function deliverFile(blob, filename, { title = 'Ready', sheetBody = null } = {})
   share.addEventListener('click', async () => {
     try {
       await navigator.share({ files: [file], title: filename });
+      onSaved && onSaved();
     } catch (e) {
       if (e.name !== 'AbortError') toast('Sharing did not work here. Use Download instead.', { error: true });
     }
@@ -1736,6 +1818,7 @@ function deliverFile(blob, filename, { title = 'Ready', sheetBody = null } = {})
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
+    onSaved && onSaved();
   });
   body.append(
     h('div', { class: 'group' }, h('div', { class: 'item' }, h('span', { class: 'grow' }, filename, h('span', { class: 'sub', text: `${Math.max(1, Math.round(blob.size / 1024))} KB` })))),
@@ -1785,10 +1868,12 @@ async function exportBackup(sheetBody = null) {
   const data = await db.exportAll();
   const stamp = new Date().toISOString().slice(0, 10);
   const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
-  state.lastBackupAt = Date.now();
-  await db.setMeta('lastBackupAt', state.lastBackupAt);
-  renderList();
-  deliverFile(blob, `Qalam backup ${stamp}.json`, { title: 'Back Up', sheetBody });
+  const onSaved = async () => {
+    state.lastBackupAt = Date.now();
+    await db.setMeta('lastBackupAt', state.lastBackupAt);
+    renderList();
+  };
+  deliverFile(blob, `Qalam backup ${stamp}.json`, { title: 'Back Up', sheetBody, onSaved });
 }
 
 function pickFile() {
@@ -1824,10 +1909,14 @@ async function importFiles(files) {
     }
   }
 }
-document.addEventListener('dragover', (e) => e.preventDefault());
+const draggingFiles = (e) => !!(e.dataTransfer && [...e.dataTransfer.types].includes('Files'));
+document.addEventListener('dragover', (e) => {
+  if (draggingFiles(e)) e.preventDefault();
+});
 document.addEventListener('drop', (e) => {
+  if (!draggingFiles(e)) return; // dragging text inside the editor stays normal
   e.preventDefault();
-  if (e.dataTransfer && e.dataTransfer.files.length) importFiles([...e.dataTransfer.files]);
+  if (e.dataTransfer.files.length) importFiles([...e.dataTransfer.files]);
 });
 
 // ---------------------------------------------------------------------------
@@ -2306,7 +2395,7 @@ async function init() {
   if (target) await openScript(target, { focus: !isTouch });
   else await createScript('');
   const savedPreview = await db.getMeta('preview', null);
-  if (savedPreview === true || (savedPreview === null && window.innerWidth >= 1400)) setPreview(true, { remember: false });
+  if ((savedPreview === true && window.innerWidth >= 1000) || (savedPreview === null && window.innerWidth >= 1400)) setPreview(true, { remember: false });
   renderList();
   updateSyncButton();
   registerServiceWorker();
