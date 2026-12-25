@@ -1,0 +1,2317 @@
+// app.js — Qalam's interface: script list, editor, pages, export, versions, sync.
+
+import { typeset, parse, isCueText, isSceneHeadingText, splitHeading, TIMES_OF_DAY, lineTop, stripInline, PAGE } from './screenplay.js';
+import * as db from './db.js';
+import { buildPDF, warmUp } from './pdf.js';
+import { toFDX, fromFDX } from './fdx.js';
+import * as sync from './sync.js';
+
+const APP_VERSION = '1.0.0';
+const $ = (s, r = document) => r.querySelector(s);
+const app = $('#app');
+const editor = $('#editor');
+const hlInner = $('#hlInner');
+const pagesEl = $('#pages');
+const previewPane = $('#previewPane');
+const suggestEl = $('#suggest');
+
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isTouch = navigator.maxTouchPoints > 0 && matchMedia('(any-pointer: coarse)').matches;
+const isMac = /Mac/.test(navigator.platform) && !isIOS;
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+const DEFAULT_SETTINGS = {
+  theme: 'auto',
+  fontSize: 17,
+  smartEnter: true,
+  autoCaps: true,
+  colors: true,
+  autoContd: true,
+  sceneNumbers: false,
+  boldScenes: false,
+  doubleSpaceScenes: false,
+  titlePage: true,
+};
+
+const state = {
+  settings: { ...DEFAULT_SETTINGS },
+  scripts: new Map(),
+  folders: new Map(),
+  current: null,
+  collapsed: new Set(['__deleted']),
+  query: '',
+  preview: false,
+  parsed: null,
+  ts: null,
+  caretLine: 0,
+  cueModeLine: -1,
+  dirty: false,
+  sugs: [],
+  sugIdx: 0,
+  sugExplicit: false,
+  sugDismissed: '',
+  find: null,
+  persisted: 'unknown',
+  lastBackupAt: null,
+  syncCfg: null,
+};
+const viewMemory = new Map(); // script id -> { start, end, scrollTop }
+
+// On iPad, setting the cursor of a text box that isn't focused opens the keyboard,
+// so the cursor is only moved there while you're already typing.
+function setSelection(a, b = a, { force = false } = {}) {
+  if (isIOS && !force && document.activeElement !== editor) return;
+  editor.setSelectionRange(a, b);
+}
+const lastVersionText = new Map();
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const debounce = (fn, ms) => {
+  let t;
+  const d = (...a) => {
+    clearTimeout(t);
+    t = setTimeout(() => fn(...a), ms);
+  };
+  d.cancel = () => clearTimeout(t);
+  return d;
+};
+
+function h(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') e.className = v;
+    else if (k === 'text') e.textContent = v;
+    else if (k === 'html') e.innerHTML = v;
+    else if (k.startsWith('on') && typeof v === 'function') e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return e;
+}
+const icon = (name) => {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const u = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  u.setAttribute('href', `#i-${name}`);
+  s.append(u);
+  return s;
+};
+
+function shortDate(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const now = new Date();
+  const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(now) - day(d)) / 86400000);
+  if (diff === 0) return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (diff === 1) return 'Yesterday';
+  if (diff < 7) return d.toLocaleDateString([], { weekday: 'long' });
+  return d.toLocaleDateString([], { month: 'numeric', day: 'numeric', year: '2-digit' });
+}
+function longDate(ts) {
+  return new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+function ago(ts) {
+  const s = Math.round((Date.now() - ts) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} hr ago`;
+  const d = Math.round(s / 86400);
+  return d === 1 ? 'yesterday' : `${d} days ago`;
+}
+const plural = (n, one, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const wordCount = (text) => (text.match(/[\p{L}\p{N}’'-]+/gu) || []).length;
+const deviceName = () => (isIOS ? 'iPad' : isMac ? 'Mac' : 'browser');
+const safeFileName = (s) => s.replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Script';
+
+// ---------------------------------------------------------------------------
+// Script names and snippets
+// ---------------------------------------------------------------------------
+function scriptName(s) {
+  if (s.name) return s.name;
+  const head = s.text.slice(0, 3000);
+  const m = head.match(/^\s*title\s*:\s*(.*)$/im);
+  if (m) {
+    const lines = head.split('\n');
+    let t = m[1].trim();
+    if (!t) {
+      const i = lines.findIndex((l) => /^\s*title\s*:/i.test(l));
+      t = (lines[i + 1] || '').trim();
+    }
+    if (t) return stripInline(t);
+  }
+  const first = meaningfulLines(s.text, 1)[0];
+  return first ? first.slice(0, 60) : 'New Script';
+}
+function meaningfulLines(text, n) {
+  const out = [];
+  const lines = text.slice(0, 4000).split('\n');
+  let inTitle = /^\s*(title|credit|author|authors|source|draft date|date|contact|notes|copyright)\s*:/i.test(lines.find((l) => l.trim()) || '');
+  for (const raw of lines) {
+    const l = raw.trim();
+    if (inTitle) {
+      if (!l) inTitle = false;
+      continue;
+    }
+    if (!l || /^\[\[.*\]\]$/.test(l) || /^\/\*/.test(l) || /^={3,}$/.test(l) || /^[#=]/.test(l)) continue;
+    out.push(stripInline(l.replace(/^[.!@>~]/, '').replace(/<$/, '').trim()));
+    if (out.length >= n) break;
+  }
+  return out;
+}
+function scriptSnippet(s) {
+  const lines = meaningfulLines(s.text, 2);
+  const name = scriptName(s);
+  return (lines[0] === name ? lines[1] : lines[0]) || 'No additional text';
+}
+
+// ---------------------------------------------------------------------------
+// Settings & theme
+// ---------------------------------------------------------------------------
+function applySettings() {
+  const s = state.settings;
+  const root = document.documentElement;
+  if (s.theme === 'auto') root.removeAttribute('data-theme');
+  else root.setAttribute('data-theme', s.theme);
+  const dark = s.theme === 'dark' || (s.theme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+  for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
+    if (s.theme === 'auto') m.setAttribute('content', m.media.includes('dark') ? '#1c1c1e' : '#ffffff');
+    else m.setAttribute('content', dark ? '#1c1c1e' : '#ffffff');
+  }
+  root.style.setProperty('--fs', `${s.fontSize}px`);
+  root.style.setProperty('--lh', `${Math.round(s.fontSize * 1.6)}px`);
+  app.dataset.colors = s.colors ? 'on' : 'off';
+}
+async function saveSettings() {
+  applySettings();
+  await db.setMeta('settings', state.settings);
+  refresh({ now: true });
+}
+const layoutOptions = (withCaret = true) => ({
+  autoContd: state.settings.autoContd,
+  sceneNumbers: state.settings.sceneNumbers,
+  boldScenes: state.settings.boldScenes,
+  doubleSpaceScenes: state.settings.doubleSpaceScenes,
+  caretLine: withCaret ? state.caretLine : -1,
+});
+
+// ---------------------------------------------------------------------------
+// Data
+// ---------------------------------------------------------------------------
+async function loadData() {
+  state.settings = { ...DEFAULT_SETTINGS, ...((await db.getMeta('settings', {})) || {}) };
+  applySettings();
+  const [scripts, folders] = await Promise.all([db.getAll('scripts'), db.getAll('folders')]);
+  state.scripts = new Map(scripts.map((s) => [s.id, s]));
+  state.folders = new Map(folders.map((f) => [f.id, f]));
+  state.collapsed = new Set((await db.getMeta('collapsed', ['__deleted'])) || []);
+  state.lastBackupAt = await db.getMeta('lastBackupAt', null);
+  state.syncCfg = await sync.getConfig();
+  if (!scripts.length) {
+    const s = await createScript(SAMPLE, { open: false, sample: true });
+    await db.setMeta('currentId', s.id);
+  }
+}
+
+async function createScript(text = '', { name = null, folderId = null, open = true, sample = false } = {}) {
+  const now = Date.now();
+  const s = { id: db.uid(), name, text, folderId, createdAt: now, updatedAt: now, deletedAt: null };
+  if (sample) s.sample = true;
+  await db.put('scripts', s);
+  state.scripts.set(s.id, s);
+  if (open) await openScript(s.id);
+  renderList();
+  return s;
+}
+
+function aliveScripts() {
+  return [...state.scripts.values()].filter((s) => !s.deletedAt).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+async function openScript(id, { focus = !isTouch } = {}) {
+  const s = state.scripts.get(id);
+  if (!s) return;
+  if (state.current && state.current.id !== id) {
+    rememberView();
+    await saveNow();
+    maybeAutoVersion(state.current);
+  }
+  state.current = s;
+  state.cueModeLine = -1;
+  closeFind();
+  editor.value = s.text;
+  const mem = viewMemory.get(id);
+  if (mem) setSelection(Math.min(mem.start, s.text.length), Math.min(mem.end, s.text.length), { force: focus });
+  else setSelection(0, 0, { force: focus });
+  ovLines = [];
+  refresh({ now: true });
+  editor.scrollTop = mem ? mem.scrollTop : 0;
+  syncOverlayScroll();
+  renderList();
+  updateTitle();
+  db.setMeta('currentId', id);
+  if (window.innerWidth < 900) setSidebar(false);
+  if (focus) editor.focus({ preventScroll: true });
+}
+function rememberView() {
+  if (!state.current) return;
+  viewMemory.set(state.current.id, { start: editor.selectionStart, end: editor.selectionEnd, scrollTop: editor.scrollTop });
+}
+
+function markDirty() {
+  if (!state.current) return;
+  state.current.text = editor.value;
+  state.current.updatedAt = Date.now();
+  if (state.current.sample) delete state.current.sample;
+  state.dirty = true;
+  scheduleSave();
+}
+const scheduleSave = debounce(() => saveNow(), 600);
+async function saveNow() {
+  scheduleSave.cancel();
+  const s = state.current;
+  if (!s || !state.dirty) return;
+  state.dirty = false;
+  try {
+    await db.put('scripts', { ...s });
+    channel && channel.postMessage({ type: 'saved', id: s.id });
+    scheduleListRender();
+    scheduleAutoSync();
+  } catch (e) {
+    state.dirty = true;
+    toast(`Qalam could not save on this device (${e.message}). Export a backup now.`, { error: true, duration: 0 });
+  }
+}
+async function updateScript(s, changes) {
+  Object.assign(s, changes, { updatedAt: Date.now() });
+  await db.put('scripts', { ...s });
+  renderList();
+  if (s === state.current) updateTitle();
+  scheduleAutoSync();
+}
+
+async function maybeAutoVersion(s) {
+  if (!s || s.deletedAt || !s.text.trim()) return;
+  try {
+    let last = lastVersionText.get(s.id);
+    if (last === undefined) {
+      const snaps = await db.snapshotsFor(s.id);
+      last = snaps.length ? snaps[0].text : null;
+    }
+    if (last !== s.text) {
+      await db.addSnapshot(s, { auto: true, label: 'Saved automatically' });
+      lastVersionText.set(s.id, s.text);
+    } else {
+      lastVersionText.set(s.id, last);
+    }
+  } catch {
+    /* versions are best effort */
+  }
+}
+
+async function reloadFromDB() {
+  const [scripts, folders] = await Promise.all([db.getAll('scripts'), db.getAll('folders')]);
+  const cur = state.current;
+  state.scripts = new Map(scripts.map((s) => [s.id, s]));
+  state.folders = new Map(folders.map((f) => [f.id, f]));
+  if (cur) {
+    const fresh = state.scripts.get(cur.id);
+    if (!fresh) {
+      state.scripts.set(cur.id, cur);
+    } else if (state.dirty || cur.updatedAt > fresh.updatedAt) {
+      state.scripts.set(cur.id, cur); // unsaved typing wins; it saves in a moment
+    } else {
+      state.current = fresh;
+      if (fresh.text !== editor.value) {
+        const { selectionStart: a, selectionEnd: b, scrollTop } = editor;
+        editor.value = fresh.text;
+        setSelection(Math.min(a, fresh.text.length), Math.min(b, fresh.text.length));
+        editor.scrollTop = scrollTop;
+        ovLines = [];
+        refresh({ now: true });
+      }
+    }
+  }
+  if (!state.current || state.current.deletedAt) {
+    const next = aliveScripts()[0];
+    if (next) await openScript(next.id, { focus: false });
+  }
+  renderList();
+  updateTitle();
+}
+
+// Other windows of Qalam on this device
+const channel = 'BroadcastChannel' in window ? new BroadcastChannel('qalam') : null;
+if (channel) {
+  channel.onmessage = async (e) => {
+    if (e.data && e.data.type === 'saved') {
+      const fresh = await db.get('scripts', e.data.id);
+      if (!fresh) return;
+      if (state.current && state.current.id === fresh.id && !state.dirty && fresh.text !== editor.value) {
+        state.scripts.set(fresh.id, fresh);
+        state.current = fresh;
+        const { selectionStart: a, scrollTop } = editor;
+        editor.value = fresh.text;
+        setSelection(Math.min(a, fresh.text.length));
+        editor.scrollTop = scrollTop;
+        ovLines = [];
+        refresh({ now: true });
+      } else if (!state.current || state.current.id !== fresh.id) {
+        state.scripts.set(fresh.id, fresh);
+      }
+      scheduleListRender();
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Script list (sidebar)
+// ---------------------------------------------------------------------------
+const listEl = $('#list');
+const scheduleListRender = debounce(() => renderList(), 250);
+
+function renderList() {
+  const q = state.query.trim().toLowerCase();
+  const all = [...state.scripts.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  const match = (s) => !q || scriptName(s).toLowerCase().includes(q) || s.text.toLowerCase().includes(q);
+  const alive = all.filter((s) => !s.deletedAt && match(s));
+  const deleted = all.filter((s) => s.deletedAt && match(s));
+  const folders = [...state.folders.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const frag = document.createDocumentFragment();
+
+  const row = (s) => {
+    const r = h('div', {
+      class: `row${state.current && s.id === state.current.id ? ' active' : ''}`,
+      role: 'button', tabindex: '0', 'data-id': s.id,
+    },
+      h('div', { class: 'row-title', text: scriptName(s) }),
+      h('div', { class: 'row-sub' }, h('time', { text: shortDate(s.updatedAt) }), scriptSnippet(s)),
+    );
+    const more = h('button', { class: 'row-more', 'aria-label': 'Script actions' }, icon('more'));
+    more.addEventListener('click', (e) => {
+      e.stopPropagation();
+      scriptMenu(s, more);
+    });
+    r.append(more);
+    r.addEventListener('click', () => (s.deletedAt ? scriptMenu(s, more) : openScript(s.id)));
+    r.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        r.click();
+      }
+    });
+    r.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      scriptMenu(s, more);
+    });
+    return r;
+  };
+  const group = (key, label, items, opts = {}) => {
+    const open = !state.collapsed.has(key);
+    const head = h('button', { class: 'group-head', 'aria-expanded': String(open) }, icon('chevron'), h('span', { text: label }), h('span', { class: 'count', text: String(items.length) }));
+    head.querySelector('svg').classList.add('chev');
+    head.addEventListener('click', () => {
+      if (state.collapsed.has(key)) state.collapsed.delete(key);
+      else state.collapsed.add(key);
+      db.setMeta('collapsed', [...state.collapsed]);
+      renderList();
+    });
+    if (opts.folder) {
+      const more = h('span', { class: 'g-more', role: 'button', tabindex: '0', 'aria-label': `Folder actions for ${label}` }, icon('more'));
+      more.addEventListener('click', (e) => {
+        e.stopPropagation();
+        folderMenu(opts.folder, more);
+      });
+      head.append(more);
+    }
+    frag.append(head);
+    if (open || q) for (const s of items) frag.append(row(s));
+  };
+
+  if (!folders.length && !deleted.length) {
+    for (const s of alive) frag.append(row(s));
+  } else {
+    const unfiled = alive.filter((s) => !s.folderId || !state.folders.has(s.folderId));
+    if (unfiled.length || !folders.length) group('__none', 'Scripts', unfiled);
+    for (const f of folders) group(f.id, f.name, alive.filter((s) => s.folderId === f.id), { folder: f });
+    if (deleted.length) group('__deleted', 'Recently Deleted', deleted);
+  }
+  if (!alive.length && !deleted.length) {
+    frag.append(h('p', { class: 'group-foot', text: q ? 'No scripts match your search.' : 'No scripts yet. Tap the pencil to start one.' }));
+  }
+  const nudge = backupNudge();
+  if (nudge) frag.append(nudge);
+  listEl.replaceChildren(frag);
+}
+
+function backupNudge() {
+  if (state.syncCfg && state.syncCfg.token) return null;
+  const user = aliveScripts().filter((s) => !s.sample);
+  if (!user.length) return null;
+  const changedSince = user.some((s) => s.updatedAt > (state.lastBackupAt || 0));
+  const oldest = Math.min(...user.map((s) => s.createdAt));
+  const due = state.lastBackupAt ? Date.now() - state.lastBackupAt > 7 * 86400000 : Date.now() - oldest > 2 * 86400000;
+  if (!changedSince || !due) return null;
+  const btn = h('button', { text: 'Back up now' });
+  btn.addEventListener('click', () => exportBackup());
+  return h('div', { class: 'backup-nudge' },
+    h('div', { text: state.lastBackupAt ? `Last backup was ${ago(state.lastBackupAt)}. Your scripts only live on this device.` : 'Your scripts only live on this device. Keep a backup in iCloud Drive or turn on sync.' }),
+    btn);
+}
+
+function scriptMenu(s, anchor) {
+  if (s.deletedAt) {
+    menu(anchor, [
+      { label: 'Restore', action: () => updateScript(s, { deletedAt: null }).then(() => openScript(s.id)) },
+      { label: 'Delete Forever…', danger: true, action: () => deleteForever(s) },
+    ]);
+    return;
+  }
+  menu(anchor, [
+    { label: 'Rename…', action: () => renameScript(s) },
+    { label: 'Duplicate', action: () => duplicateScript(s) },
+    { label: 'Move to Folder…', action: () => moveToFolder(s) },
+    { label: 'Export…', action: () => openScript(s.id, { focus: false }).then(() => openExport()) },
+    'sep',
+    { label: 'Delete', danger: true, action: () => deleteScript(s) },
+  ]);
+}
+
+async function renameScript(s) {
+  const v = await promptDialog('Rename Script', s.name || scriptName(s), { ok: 'Rename', placeholder: 'Script name' });
+  if (v == null) return;
+  await updateScript(s, { name: v.trim() || null });
+}
+async function duplicateScript(s) {
+  await saveNow();
+  await createScript(s.text, { name: `${scriptName(s)} copy`, folderId: s.folderId });
+  toast('Duplicated.');
+}
+async function deleteScript(s) {
+  await saveNow();
+  await updateScript(s, { deletedAt: Date.now() });
+  if (state.current && state.current.id === s.id) {
+    const next = aliveScripts()[0];
+    if (next) await openScript(next.id, { focus: false });
+    else await createScript('');
+  }
+  toast('Moved to Recently Deleted.', { action: 'Undo', onAction: () => updateScript(s, { deletedAt: null }).then(() => openScript(s.id)) });
+}
+async function deleteForever(s) {
+  const ok = await confirmDialog(`Delete “${scriptName(s)}” forever? Its versions are deleted too. This can’t be undone.`, { ok: 'Delete Forever', danger: true });
+  if (!ok) return;
+  await db.del('scripts', s.id);
+  for (const snap of await db.snapshotsFor(s.id)) await db.del('snapshots', snap.id);
+  const tomb = (await db.getMeta('tombstones', [])) || [];
+  await db.setMeta('tombstones', [...tomb, s.id]);
+  state.scripts.delete(s.id);
+  renderList();
+}
+async function newFolder() {
+  const name = await promptDialog('New Folder', '', { ok: 'Create', placeholder: 'Folder name' });
+  if (!name || !name.trim()) return null;
+  const now = Date.now();
+  const f = { id: db.uid(), name: name.trim(), createdAt: now, updatedAt: now };
+  await db.put('folders', f);
+  state.folders.set(f.id, f);
+  state.collapsed.delete(f.id);
+  renderList();
+  scheduleAutoSync();
+  return f;
+}
+function folderMenu(f, anchor) {
+  menu(anchor, [
+    { label: 'Rename Folder…', action: async () => {
+      const v = await promptDialog('Rename Folder', f.name, { ok: 'Rename' });
+      if (!v || !v.trim()) return;
+      f.name = v.trim();
+      f.updatedAt = Date.now();
+      await db.put('folders', f);
+      renderList();
+      scheduleAutoSync();
+    } },
+    { label: 'Delete Folder…', danger: true, action: async () => {
+      const ok = await confirmDialog(`Delete the folder “${f.name}”? Its scripts move to Scripts; none are deleted.`, { ok: 'Delete Folder', danger: true });
+      if (!ok) return;
+      for (const s of state.scripts.values()) if (s.folderId === f.id) await updateScript(s, { folderId: null });
+      await db.del('folders', f.id);
+      const tomb = (await db.getMeta('tombstones', [])) || [];
+      await db.setMeta('tombstones', [...tomb, f.id]);
+      state.folders.delete(f.id);
+      renderList();
+    } },
+  ]);
+}
+function moveToFolder(s) {
+  const body = h('div');
+  const { close } = sheet('Move to Folder', body);
+  const grp = h('div', { class: 'group' });
+  const choose = async (folderId) => {
+    close();
+    await updateScript(s, { folderId });
+  };
+  const item = (label, folderId) => {
+    const b = h('button', { class: 'item' }, icon('folder'), h('span', { class: 'grow', text: label }), (s.folderId || null) === folderId ? h('span', { class: 'value', text: 'Current' }) : null);
+    b.addEventListener('click', () => choose(folderId));
+    return b;
+  };
+  grp.append(item('Scripts (no folder)', null));
+  for (const f of [...state.folders.values()].sort((a, b) => a.name.localeCompare(b.name))) grp.append(item(f.name, f.id));
+  const nf = h('button', { class: 'item accent', text: 'New Folder…' });
+  nf.addEventListener('click', async () => {
+    close();
+    const f = await newFolder();
+    if (f) await updateScript(s, { folderId: f.id });
+  });
+  grp.append(nf);
+  body.append(grp);
+}
+
+// ---------------------------------------------------------------------------
+// Editor: lines, overlay colours, element label
+// ---------------------------------------------------------------------------
+let linesCache = { value: null, lines: [] };
+function allLines() {
+  if (linesCache.value !== editor.value) linesCache = { value: editor.value, lines: editor.value.split('\n') };
+  return linesCache.lines;
+}
+function lineInfo(pos = editor.selectionStart) {
+  const v = editor.value;
+  const start = v.lastIndexOf('\n', pos - 1) + 1;
+  let end = v.indexOf('\n', pos);
+  if (end < 0) end = v.length;
+  let idx = 0;
+  for (let i = v.indexOf('\n'); i !== -1 && i < start; i = v.indexOf('\n', i + 1)) idx++;
+  return { start, end, idx, text: v.slice(start, end) };
+}
+const isBlankLine = (idx) => idx < 0 || (allLines()[idx] || '').trim() === '';
+const prevBlank = (idx) => idx === 0 || isBlankLine(idx - 1);
+
+const CLS = {
+  scene: 'h-scene', character: 'h-char', paren: 'h-paren', transition: 'h-trans', centered: 'h-center',
+  section: 'h-section', synopsis: 'h-syn', title: 'h-title', page_break: 'h-pb', lyric: 'h-lyric',
+  note: 'h-note', boneyard: 'h-bone',
+};
+const LABEL = {
+  scene: 'Scene Heading', action: 'Action', character: 'Character', dialogue: 'Dialogue', paren: 'Parenthetical',
+  transition: 'Transition', centered: 'Centered', section: 'Section', synopsis: 'Synopsis', note: 'Note',
+  boneyard: 'Hidden text', title: 'Title Page', page_break: 'Page Break', lyric: 'Lyric',
+};
+
+let ovLines = [];
+function decorateLine(text) {
+  const f = state.find;
+  if (f && f.q) {
+    const lower = text.toLowerCase();
+    const q = f.q.toLowerCase();
+    let out = '';
+    let k = 0;
+    for (let i = lower.indexOf(q); i !== -1; i = lower.indexOf(q, i + q.length)) {
+      out += esc(text.slice(k, i)) + `<mark class="h-find">${esc(text.slice(i, i + q.length))}</mark>`;
+      k = i + q.length;
+    }
+    if (k) return out + esc(text.slice(k));
+  }
+  let html = esc(text);
+  if (html.includes('[[')) html = html.replace(/\[\[.*?(\]\]|$)/g, '<span class="h-note">$&</span>');
+  if (html.includes('/*')) html = html.replace(/\/\*.*?(\*\/|$)/g, '<span class="h-bone">$&</span>');
+  return html;
+}
+function renderOverlay() {
+  const lines = allLines();
+  const types = state.parsed ? state.parsed.lineTypes : [];
+  const html = new Array(lines.length);
+  for (let i = 0; i < lines.length; i++) {
+    const cls = state.cueModeLine === i ? 'h-char' : CLS[types[i]] || '';
+    html[i] = `<span${cls ? ` class="${cls}"` : ''}>${decorateLine(lines[i])}</span>`;
+  }
+  if (html.length !== ovLines.length) {
+    hlInner.innerHTML = html.join('\n') + '\n ';
+  } else {
+    const kids = hlInner.children;
+    for (let i = 0; i < html.length; i++) if (html[i] !== ovLines[i]) kids[i].outerHTML = html[i];
+  }
+  ovLines = html;
+  markCurrentFind();
+}
+function syncOverlayScroll() {
+  hlInner.style.transform = `translateY(${-editor.scrollTop}px)`;
+}
+function syncOverlayWidth() {
+  hlInner.style.width = `${editor.clientWidth}px`;
+}
+
+function elementLabel() {
+  if (!state.parsed) return '';
+  const { idx, text } = lineInfo();
+  if (state.cueModeLine === idx) return 'Character';
+  const types = state.parsed.lineTypes;
+  const t = types[idx];
+  if (t && t !== 'blank') return LABEL[t] || '';
+  if (text.trim() === '' && idx > 0 && !isBlankLine(idx - 1) && ['character', 'paren', 'dialogue'].includes(types[idx - 1])) return 'Dialogue';
+  return prevBlank(idx) ? 'Action' : '';
+}
+function updateElementTag() {
+  const label = elementLabel();
+  $('#elementTag').textContent = label;
+  $('#kbTag').textContent = label;
+}
+
+// Parse for colours and suggestions (fast, on every keystroke).
+function reparse() {
+  const info = lineInfo();
+  state.caretLine = info.idx;
+  if (state.cueModeLine !== info.idx) state.cueModeLine = -1;
+  state.parsed = parse(editor.value, { caretLine: info.idx });
+}
+
+// Full typesetting (pages, stats) is debounced.
+const scheduleTypeset = debounce(() => runTypeset(), 250);
+function runTypeset() {
+  state.ts = typeset(editor.value, layoutOptions(true));
+  updateStats();
+  if (state.preview) {
+    renderPages();
+    revealInPreview(state.caretLine);
+  }
+}
+function refresh({ now = false } = {}) {
+  reparse();
+  renderOverlay();
+  updateElementTag();
+  if (now) {
+    scheduleTypeset.cancel();
+    runTypeset();
+  } else {
+    scheduleTypeset();
+  }
+}
+
+function updateStats() {
+  const st = state.ts ? state.ts.stats : null;
+  const el = $('#docStats');
+  if (!st || !st.pages) {
+    el.textContent = 'Empty';
+    return;
+  }
+  // Short scripts show quarter pages (¾ page, 1¼ pages); long ones show the printed page count.
+  let pages;
+  if (st.pages < 10) {
+    const q = Math.max(0.25, Math.round(st.exactPages * 4) / 4);
+    const whole = Math.floor(q);
+    const frac = { 0: '', 0.25: '¼', 0.5: '½', 0.75: '¾' }[q - whole];
+    pages = `${whole || ''}${frac} ${q <= 1 ? 'page' : 'pages'}`;
+  } else {
+    pages = plural(st.pages, 'page');
+  }
+  el.textContent = `${pages}, about ${plural(st.minutes, 'minute')}`;
+}
+function updateTitle() {
+  const name = state.current ? scriptName(state.current) : 'Qalam';
+  $('#docTitle').textContent = name;
+  document.title = name;
+}
+
+// ---------------------------------------------------------------------------
+// Editor: typing behaviour
+// ---------------------------------------------------------------------------
+function insertText(text, start = editor.selectionStart, end = editor.selectionEnd) {
+  if (document.activeElement !== editor) editor.focus({ preventScroll: true });
+  if (editor.selectionStart !== start || editor.selectionEnd !== end) editor.setSelectionRange(start, end);
+  let ok = false;
+  try {
+    ok = text === '' ? (start === end ? true : document.execCommand('delete')) : document.execCommand('insertText', false, text);
+  } catch {
+    ok = false;
+  }
+  if (!ok) {
+    editor.setRangeText(text, start, end, 'end');
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+}
+
+const SCENE_START = /^(?:\.(?![.\s])|(?:INT\.?\/EXT|INT\/EXT|EXT\.?\/INT|I\/E|INT|EXT|EST)(?:\.|\s))/i;
+function upperContext(idx, text) {
+  if (!state.settings.autoCaps) return false;
+  if (state.cueModeLine === idx) return true;
+  return prevBlank(idx) && SCENE_START.test(text) && !isInTitlePage(idx);
+}
+function isInTitlePage(idx) {
+  return state.parsed && state.parsed.lineTypes[idx] === 'title';
+}
+
+editor.addEventListener('beforeinput', (e) => {
+  if (e.isComposing || e.inputType !== 'insertText' || !e.data) return;
+  const up = e.data.toUpperCase();
+  if (up === e.data) return;
+  const info = lineInfo();
+  const before = info.text.slice(0, editor.selectionStart - info.start) + e.data;
+  if (upperContext(info.idx, info.text) || upperContext(info.idx, before)) {
+    e.preventDefault();
+    insertText(up);
+  }
+});
+
+function fixCapsAfterInput() {
+  const info = lineInfo();
+  if (editor.selectionStart !== editor.selectionEnd) return;
+  if (!upperContext(info.idx, info.text)) return;
+  const caret = editor.selectionStart;
+  const before = info.text.slice(0, caret - info.start);
+  const up = before.toUpperCase();
+  if (up !== before) insertText(up, info.start, caret);
+}
+
+let inFix = false;
+editor.addEventListener('input', (e) => {
+  if (!state.current) return;
+  if (!inFix && !e.isComposing) {
+    inFix = true;
+    try {
+      fixCapsAfterInput();
+    } finally {
+      inFix = false;
+    }
+  }
+  markDirty();
+  refresh();
+  if (state.find) updateFindMatches(false);
+  updateSuggestions();
+  if (!state.current.name) scheduleTitleUpdate();
+});
+const scheduleTitleUpdate = debounce(() => {
+  updateTitle();
+  scheduleListRender();
+}, 500);
+
+let lastCaretLine = -1;
+function onCaretMove() {
+  if (document.activeElement !== editor) return;
+  const info = lineInfo();
+  if (info.idx !== lastCaretLine) {
+    if (state.cueModeLine !== -1 && state.cueModeLine !== info.idx) state.cueModeLine = -1;
+    lastCaretLine = info.idx;
+    refresh();
+  } else {
+    updateElementTag();
+  }
+  updateSuggestions();
+}
+document.addEventListener('selectionchange', () => {
+  if (document.activeElement === editor) onCaretMove();
+});
+editor.addEventListener('scroll', () => {
+  syncOverlayScroll();
+  if (!suggestEl.hidden) positionSuggestions();
+});
+
+function handleEnter(e) {
+  if (e.shiftKey || e.altKey || e.metaKey || e.ctrlKey) return false;
+  if (state.sugs.length && state.sugExplicit) {
+    acceptSuggestion(state.sugs[state.sugIdx]);
+    return true;
+  }
+  if (!state.settings.smartEnter) return false;
+  const { selectionStart: s, selectionEnd: en } = editor;
+  if (s !== en) return false;
+  const info = lineInfo(s);
+  if (s !== info.end) return false;
+  const t = info.text.trim();
+  const idx = info.idx;
+  if (!t) {
+    state.cueModeLine = -1;
+    return false;
+  }
+  if (isInTitlePage(idx)) return false;
+  const types = state.parsed.lineTypes;
+  const pb = prevBlank(idx);
+  const cueMode = state.cueModeLine === idx;
+
+  if (pb && isSceneHeadingText(t) && !cueMode) {
+    if (state.settings.autoCaps && t !== t.toUpperCase()) insertText(info.text.toUpperCase(), info.start, info.end);
+    insertText('\n\n');
+    return true;
+  }
+  const known = state.parsed.characters.has(t.replace(/^@/, '').replace(/\(.*?\)/g, '').trim().toUpperCase());
+  if (cueMode || (pb && (isCueText(t) || (known && state.settings.autoCaps)) && !/TO:$/.test(t))) {
+    if (!isCueText(t)) {
+      // Scripts without capital letters (Arabic, Urdu) mark a name with @; others are capitalised.
+      const hasCase = /[\p{Lu}\p{Ll}]/u.test(t);
+      if (hasCase) insertText(info.text.toUpperCase(), info.start, info.end);
+      else insertText('@', info.start, info.start);
+    }
+    state.cueModeLine = -1;
+    insertText('\n');
+    return true;
+  }
+  const type = types[idx];
+  if (type === 'character' || type === 'paren') {
+    insertText('\n');
+    return true;
+  }
+  if (['dialogue', 'action', 'transition', 'centered', 'lyric', 'section', 'synopsis', 'scene', 'page_break'].includes(type)) {
+    insertText('\n\n');
+    return true;
+  }
+  return false;
+}
+
+function handleTab(shift = false) {
+  if (!shift && state.sugs.length) {
+    acceptSuggestion(state.sugs[state.sugIdx]);
+    return;
+  }
+  const info = lineInfo();
+  const { idx, text } = info;
+  const t = text.trim();
+  const types = state.parsed.lineTypes;
+  const prevType = idx > 0 && !isBlankLine(idx - 1) ? types[idx - 1] : null;
+  const inDialogue = ['character', 'dialogue', 'paren'].includes(prevType) || ['dialogue', 'paren'].includes(types[idx]);
+
+  if (inDialogue && state.cueModeLine !== idx) {
+    if (!t) {
+      if (!shift) {
+        insertText('()', info.start, info.end);
+        editor.setSelectionRange(info.start + 1, info.start + 1);
+      }
+    } else if (/^\(.*\)$/.test(t)) {
+      insertText(t.slice(1, -1), info.start, info.end);
+    } else if (!shift) {
+      insertText(`(${t})`, info.start, info.end);
+    }
+    refresh();
+    return;
+  }
+
+  // Action context: cycle empty line → Character → INT. → EXT. → Action.
+  if (!t) {
+    if (shift) {
+      state.cueModeLine = -1;
+    } else if (state.cueModeLine !== idx) {
+      state.cueModeLine = idx;
+    } else {
+      state.cueModeLine = -1;
+      insertText('INT. ', info.start, info.end);
+    }
+    refresh();
+    updateSuggestions(true);
+    return;
+  }
+  if (/^INT\.\s?$/i.test(text)) {
+    if (shift) {
+      insertText('', info.start, info.end);
+      state.cueModeLine = idx;
+    } else insertText('EXT. ', info.start, info.end);
+    refresh();
+    updateSuggestions(true);
+    return;
+  }
+  if (/^EXT\.\s?$/i.test(text)) {
+    insertText(shift ? 'INT. ' : '', info.start, info.end);
+    refresh();
+    updateSuggestions(true);
+    return;
+  }
+  if (!shift && prevBlank(idx) && !isSceneHeadingText(t) && !isCueText(t)) {
+    // Turn this line into a character cue.
+    insertText(text.toUpperCase(), info.start, info.end);
+    state.cueModeLine = idx;
+    refresh();
+  }
+}
+
+function wrapSelection(marker) {
+  const { selectionStart: a, selectionEnd: b, value } = editor;
+  const sel = value.slice(a, b);
+  insertText(marker + sel + marker, a, b);
+  if (!sel) editor.setSelectionRange(a + marker.length, a + marker.length);
+  else editor.setSelectionRange(a + marker.length, b + marker.length);
+}
+
+editor.addEventListener('keydown', (e) => {
+  if (e.isComposing) return;
+  const mod = e.metaKey || e.ctrlKey;
+  if (!suggestEl.hidden && state.sugs.length) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const n = state.sugs.length;
+      state.sugIdx = (state.sugIdx + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+      state.sugExplicit = true;
+      renderSuggestions();
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      dismissSuggestions();
+      return;
+    }
+  }
+  if (e.key === 'Tab' && !mod && !e.altKey) {
+    e.preventDefault();
+    handleTab(e.shiftKey);
+    return;
+  }
+  if (e.key === 'Enter') {
+    if (handleEnter(e)) e.preventDefault();
+    return;
+  }
+  if (mod && !e.shiftKey && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (k === 'b') { e.preventDefault(); wrapSelection('**'); }
+    else if (k === 'i') { e.preventDefault(); wrapSelection('*'); }
+    else if (k === 'u') { e.preventDefault(); wrapSelection('_'); }
+  }
+});
+
+editor.addEventListener('focus', () => {
+  if (isTouch) {
+    app.classList.add('has-kbbar');
+    $('#kbbar').hidden = false;
+  }
+});
+editor.addEventListener('blur', () => {
+  setTimeout(() => {
+    if (document.activeElement !== editor) {
+      app.classList.remove('has-kbbar');
+      $('#kbbar').hidden = true;
+      hideSuggestions();
+    }
+  }, 150);
+});
+
+// ---------------------------------------------------------------------------
+// Autocomplete: character names, locations, times of day
+// ---------------------------------------------------------------------------
+const SCENE_PREFIX_RE = /^(\.(?=[^.\s])|(?:INT\.?\/EXT|INT\/EXT|EXT\.?\/INT|I\/E|INT|EXT|EST)(?:\.\s*|\s+))/i;
+
+function computeSuggestions() {
+  if (!state.parsed || editor.selectionStart !== editor.selectionEnd) return [];
+  const info = lineInfo();
+  const caret = editor.selectionStart;
+  if (caret !== info.end || !prevBlank(info.idx) || isInTitlePage(info.idx)) return [];
+  const line = info.text;
+  const ranked = (map) => [...map.entries()].sort((a, b) => b[1] - a[1]).map((x) => x[0]);
+
+  const m = line.match(SCENE_PREFIX_RE);
+  if (m && state.cueModeLine !== info.idx) {
+    const rest = line.slice(m[0].length);
+    const dash = rest.search(/\s+[-–—]\s*[^-–—]*$/);
+    if (dash >= 0) {
+      const part = rest.slice(dash).replace(/^\s+[-–—]\s*/, '');
+      const from = info.start + m[0].length + dash;
+      const q = part.toUpperCase();
+      return TIMES_OF_DAY.filter((t) => t.startsWith(q) && t !== q).slice(0, 7)
+        .map((t) => ({ label: t, from, text: ` - ${t}` }));
+    }
+    const q = rest.toUpperCase();
+    return ranked(state.parsed.locations).filter((l) => l.startsWith(q) && l !== q).slice(0, 7)
+      .map((l) => ({ label: l, from: info.start + m[0].length, text: `${l} - `, chain: true }));
+  }
+  const cueMode = state.cueModeLine === info.idx;
+  const at = line.startsWith('@');
+  const typed = at ? line.slice(1) : line;
+  const looksLikeCue = cueMode || at || (typed.length >= 2 && isCueText(typed) && !SCENE_START.test(typed));
+  if (!looksLikeCue) return [];
+  const q = typed.toUpperCase();
+  return ranked(state.parsed.characters).filter((n) => n.startsWith(q) && n !== q).slice(0, 7)
+    .map((n) => ({ label: n, from: info.start + (at ? 1 : 0), text: n }));
+}
+
+function updateSuggestions(force = false) {
+  if (document.activeElement !== editor) return hideSuggestions();
+  const key = `${state.caretLine}:${lineInfo().text}`;
+  if (!force && state.sugDismissed === key) return hideSuggestions();
+  if (force) state.sugDismissed = '';
+  const list = computeSuggestions();
+  const same = list.length === state.sugs.length && list.every((s, i) => s.label === state.sugs[i].label);
+  state.sugs = list;
+  if (!same) {
+    state.sugIdx = 0;
+    state.sugExplicit = false;
+  }
+  if (!list.length) return hideSuggestions();
+  renderSuggestions();
+}
+function renderSuggestions() {
+  suggestEl.replaceChildren(
+    ...state.sugs.map((s, i) => {
+      const b = h('button', { class: i === state.sugIdx ? 'sel' : '', role: 'option', 'aria-selected': String(i === state.sugIdx) },
+        h('span', { text: s.label }), i === state.sugIdx && !isTouch ? h('span', { class: 'hint', text: 'Tab' }) : null);
+      const pick = (e) => {
+        e.preventDefault();
+        acceptSuggestion(s);
+      };
+      b.addEventListener('mousedown', pick);
+      b.addEventListener('touchstart', pick, { passive: false });
+      return b;
+    }),
+  );
+  suggestEl.hidden = false;
+  positionSuggestions();
+}
+function caretRect() {
+  const info = lineInfo();
+  const span = hlInner.children[info.idx];
+  if (!span) return null;
+  let col = editor.selectionStart - info.start;
+  const walker = document.createTreeWalker(span, NodeFilter.SHOW_TEXT);
+  let node;
+  let rect = null;
+  while ((node = walker.nextNode())) {
+    if (col <= node.length) {
+      const r = document.createRange();
+      r.setStart(node, col);
+      r.collapse(true);
+      const rects = r.getClientRects();
+      rect = rects.length ? rects[rects.length - 1] : r.getBoundingClientRect();
+      break;
+    }
+    col -= node.length;
+  }
+  if (!rect || (!rect.height && !rect.top)) rect = span.getBoundingClientRect();
+  return rect;
+}
+function positionSuggestions() {
+  const r = caretRect();
+  if (!r) return hideSuggestions();
+  const pop = suggestEl.getBoundingClientRect();
+  const vvH = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  const kb = app.classList.contains('has-kbbar') ? 50 : 0;
+  let top = r.bottom + 6;
+  if (top + pop.height > vvH - kb - 8) top = Math.max(8, r.top - pop.height - 6);
+  const left = Math.min(Math.max(8, r.left - 10), window.innerWidth - pop.width - 8);
+  suggestEl.style.top = `${top}px`;
+  suggestEl.style.left = `${left}px`;
+}
+function hideSuggestions() {
+  suggestEl.hidden = true;
+  state.sugs = [];
+}
+function dismissSuggestions() {
+  state.sugDismissed = `${state.caretLine}:${lineInfo().text}`;
+  hideSuggestions();
+}
+function acceptSuggestion(s) {
+  if (!s) return;
+  const caret = editor.selectionStart;
+  insertText(s.text, s.from, caret);
+  if (state.cueModeLine !== -1) state.cueModeLine = lineInfo().idx;
+  hideSuggestions();
+  refresh();
+  if (s.chain) updateSuggestions(true);
+}
+
+// ---------------------------------------------------------------------------
+// Pages (live preview)
+// ---------------------------------------------------------------------------
+const PX = 96; // CSS pixels per inch
+function runHTML(r) {
+  let t = esc(r.t);
+  if (r.u) t = `<u>${t}</u>`;
+  if (r.i) t = `<i>${t}</i>`;
+  if (r.b) t = `<b>${t}</b>`;
+  return t;
+}
+function lineHTML(l, topIn) {
+  const top = (topIn * PX).toFixed(2);
+  let style = `top:${top}px;`;
+  let cls = `ln t-${l.type}`;
+  let extra = '';
+  if (l.rtl && l.box) {
+    style += `left:${(l.box.left * PX).toFixed(2)}px;width:${(l.box.width * PX).toFixed(2)}px;text-align:${l.box.align};`;
+    cls += ' rtl';
+    extra = ' dir="rtl"';
+  } else {
+    style += `left:${(l.x * PX).toFixed(2)}px;`;
+  }
+  let out = `<div class="${cls}" style="${style}" data-src="${l.src}"${extra}>${l.runs.map(runHTML).join('')}</div>`;
+  if (l.sceneNumber) {
+    const n = esc(l.sceneNumber);
+    const leftX = (PAGE.left - 0.4) * PX - l.sceneNumber.length * 9.6;
+    const rightX = (PAGE.width - PAGE.right + 0.4) * PX;
+    out += `<div class="ln pnum" style="top:${top}px;left:${leftX.toFixed(2)}px">${n}</div><div class="ln pnum" style="top:${top}px;left:${rightX.toFixed(2)}px">${n}</div>`;
+  }
+  return out;
+}
+function renderPages() {
+  const ts = state.ts;
+  if (!ts) return;
+  const items = [];
+  if (state.settings.titlePage && ts.titlePage) items.push({ key: 'title', html: ts.titlePage.lines.map((l) => lineHTML(l, l.yIn)).join('') });
+  for (const p of ts.pages) {
+    let html = '';
+    if (p.number > 1) {
+      const label = `${p.number}.`;
+      html += `<div class="ln pnum" style="top:${PAGE.pageNumberY * PX}px;left:${((PAGE.width - PAGE.right) * PX - label.length * 9.6).toFixed(2)}px">${label}</div>`;
+    }
+    html += p.lines.map((l) => lineHTML(l, lineTop(l.y))).join('');
+    items.push({ key: String(p.number), html });
+  }
+  if (!items.length) {
+    pagesEl.innerHTML = '<div class="preview-empty">Your pages appear here as you write.</div>';
+    return;
+  }
+  const empty = pagesEl.querySelector('.preview-empty');
+  if (empty) empty.remove();
+  items.forEach((it, i) => {
+    let node = pagesEl.children[i];
+    if (!node) {
+      node = h('div', { class: 'page' });
+      pagesEl.append(node);
+    }
+    if (node._html !== it.html) {
+      node.innerHTML = it.html;
+      node._html = it.html;
+    }
+    node.dataset.page = it.key;
+  });
+  while (pagesEl.children.length > items.length) pagesEl.lastElementChild.remove();
+  updateZoom();
+}
+function updateZoom() {
+  const w = previewPane.clientWidth - 32;
+  const z = Math.max(0.3, Math.min(1, w / 816));
+  pagesEl.style.setProperty('--zoom', z.toFixed(4));
+}
+function revealInPreview(lineIdx) {
+  if (!state.preview || !state.ts) return;
+  const pages = state.ts.pages;
+  let page = null;
+  for (const p of pages) {
+    if (p.srcMin <= lineIdx) page = p;
+    else break;
+  }
+  if (!page) return;
+  const node = pagesEl.querySelector(`.page[data-page="${page.number}"]`);
+  if (!node) return;
+  let best = null;
+  let bestSrc = -1;
+  for (const el of node.querySelectorAll('.ln[data-src]')) {
+    const src = +el.dataset.src;
+    if (src <= lineIdx && src >= bestSrc) {
+      best = el;
+      bestSrc = src;
+    }
+  }
+  const target = best || node;
+  const pr = previewPane.getBoundingClientRect();
+  const r = target.getBoundingClientRect();
+  if (r.top < pr.top + 40 || r.bottom > pr.bottom - 40) {
+    previewPane.scrollTop += r.top - pr.top - pr.height / 3;
+  }
+}
+pagesEl.addEventListener('click', (e) => {
+  const ln = e.target.closest('.ln[data-src]');
+  if (!ln) return;
+  const src = +ln.dataset.src;
+  if (src >= 0) jumpToLine(src, { focus: true });
+});
+
+function setPreview(on, { remember = true } = {}) {
+  state.preview = on;
+  if (remember) db.setMeta('preview', on);
+  app.dataset.preview = on ? 'on' : 'off';
+  $('#previewBtn').setAttribute('aria-pressed', String(on));
+  if (on) {
+    if (window.innerWidth >= 1000 && window.innerWidth < 1400) setSidebar(false);
+    runTypeset();
+  }
+}
+function jumpToLine(idx, { focus = !isTouch } = {}) {
+  const v = editor.value;
+  let pos = 0;
+  for (let i = 0; i < idx; i++) {
+    const n = v.indexOf('\n', pos);
+    if (n === -1) break;
+    pos = n + 1;
+  }
+  if (state.preview && window.innerWidth < 1000) setPreview(false);
+  if (focus) editor.focus({ preventScroll: true });
+  setSelection(pos, pos);
+  requestAnimationFrame(() => scrollEditorToLine(idx));
+}
+function scrollEditorToLine(idx) {
+  const span = hlInner.children[idx];
+  if (!span) return;
+  editor.scrollTop = Math.max(0, span.offsetTop - editor.clientHeight * 0.3);
+  syncOverlayScroll();
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar visibility
+// ---------------------------------------------------------------------------
+function setSidebar(open) {
+  app.dataset.sidebar = open ? 'open' : 'closed';
+  requestAnimationFrame(() => {
+    syncOverlayWidth();
+    updateZoom();
+  });
+}
+$('#sidebarBtn').addEventListener('click', () => setSidebar(app.dataset.sidebar !== 'open'));
+$('#scrim').addEventListener('click', () => setSidebar(false));
+$('#newScriptBtn').addEventListener('click', async () => {
+  await createScript('');
+  editor.focus();
+});
+$('#newFolderBtn').addEventListener('click', () => newFolder());
+$('#settingsBtn').addEventListener('click', () => openSettings());
+$('#search').addEventListener('input', (e) => {
+  state.query = e.target.value;
+  renderList();
+});
+$('#docTitle').addEventListener('click', () => state.current && renameScript(state.current));
+$('#previewBtn').addEventListener('click', () => setPreview(!state.preview));
+$('#shareBtn').addEventListener('click', () => openExport());
+$('#scenesBtn').addEventListener('click', () => openNavigator());
+$('#moreBtn').addEventListener('click', (e) => moreMenu(e.currentTarget));
+$('#syncBtn').addEventListener('click', () => runSync({ manual: true }));
+
+function moreMenu(anchor) {
+  const s = state.current;
+  menu(anchor, [
+    { label: 'Title Page…', action: () => openTitlePage() },
+    { label: 'Find & Replace', action: () => openFind() },
+    { label: 'Versions…', action: () => openVersions() },
+    'sep',
+    { label: 'Duplicate', action: () => s && duplicateScript(s) },
+    { label: 'Move to Folder…', action: () => s && moveToFolder(s) },
+    { label: 'Delete Script', danger: true, action: () => s && deleteScript(s) },
+    'sep',
+    { label: 'Settings', action: () => openSettings() },
+    { label: 'Help & Fountain Guide', action: () => openHelp() },
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// Find & replace
+// ---------------------------------------------------------------------------
+const findInput = $('#findInput');
+const replaceInput = $('#replaceInput');
+function openFind(q) {
+  $('#findbar').hidden = false;
+  state.find = state.find || { q: '', matches: [], cur: 0 };
+  const sel = editor.value.slice(editor.selectionStart, editor.selectionEnd);
+  if (q != null) findInput.value = q;
+  else if (sel && !sel.includes('\n')) findInput.value = sel;
+  findInput.focus();
+  findInput.select();
+  updateFindMatches(true);
+}
+function closeFind() {
+  if (!state.find) return;
+  state.find = null;
+  $('#findbar').hidden = true;
+  ovLines = [];
+  renderOverlay();
+}
+function updateFindMatches(jump) {
+  const f = state.find;
+  if (!f) return;
+  f.q = findInput.value;
+  f.matches = [];
+  if (f.q) {
+    const v = editor.value.toLowerCase();
+    const q = f.q.toLowerCase();
+    for (let i = v.indexOf(q); i !== -1; i = v.indexOf(q, i + q.length)) f.matches.push(i);
+  }
+  if (jump) {
+    const caret = editor.selectionStart;
+    f.cur = Math.max(0, f.matches.findIndex((m) => m >= caret));
+  }
+  f.cur = Math.min(f.cur, Math.max(0, f.matches.length - 1));
+  $('#findCount').textContent = f.q ? (f.matches.length ? `${f.cur + 1} of ${f.matches.length}` : 'None') : '';
+  ovLines = [];
+  renderOverlay();
+  if (jump) revealMatch();
+}
+function markCurrentFind() {
+  const f = state.find;
+  if (!f || !f.matches.length) return;
+  const marks = hlInner.querySelectorAll('mark.h-find');
+  marks.forEach((m, i) => m.classList.toggle('cur', i === f.cur));
+}
+function revealMatch() {
+  const f = state.find;
+  if (!f || !f.matches.length) return;
+  const pos = f.matches[f.cur];
+  setSelection(pos, pos + f.q.length);
+  scrollEditorToLine(lineInfo(pos).idx);
+  markCurrentFind();
+}
+function stepFind(d) {
+  const f = state.find;
+  if (!f || !f.matches.length) return;
+  f.cur = (f.cur + d + f.matches.length) % f.matches.length;
+  $('#findCount').textContent = `${f.cur + 1} of ${f.matches.length}`;
+  revealMatch();
+}
+findInput.addEventListener('input', () => updateFindMatches(true));
+findInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    stepFind(e.shiftKey ? -1 : 1);
+  } else if (e.key === 'Escape') {
+    closeFind();
+    editor.focus();
+  }
+});
+replaceInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeFind();
+    editor.focus();
+  }
+});
+$('#findNext').addEventListener('click', () => stepFind(1));
+$('#findPrev').addEventListener('click', () => stepFind(-1));
+$('#findClose').addEventListener('click', () => closeFind());
+$('#replaceOne').addEventListener('click', () => {
+  const f = state.find;
+  if (!f || !f.matches.length) return;
+  const pos = f.matches[f.cur];
+  insertText(replaceInput.value, pos, pos + f.q.length);
+  updateFindMatches(false);
+  revealMatch();
+});
+$('#replaceAll').addEventListener('click', () => {
+  const f = state.find;
+  if (!f || !f.matches.length) return;
+  const n = f.matches.length;
+  const q = f.q;
+  const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  const next = editor.value.replace(re, () => replaceInput.value);
+  insertText(next, 0, editor.value.length);
+  updateFindMatches(false);
+  toast(`Replaced ${plural(n, 'match', 'matches')}.`);
+});
+
+// ---------------------------------------------------------------------------
+// Layers: menus, sheets, dialogs, toasts
+// ---------------------------------------------------------------------------
+const layersEl = $('#layers');
+const layerStack = [];
+function pushLayer(el, onClose) {
+  const entry = { el, onClose };
+  layerStack.push(entry);
+  layersEl.append(el);
+  return () => {
+    const i = layerStack.indexOf(entry);
+    if (i === -1) return;
+    layerStack.splice(i, 1);
+    el.remove();
+    onClose && onClose();
+  };
+}
+function closeTopLayer() {
+  const top = layerStack[layerStack.length - 1];
+  if (!top) return false;
+  layerStack.pop();
+  top.el.remove();
+  top.onClose && top.onClose();
+  return true;
+}
+
+function menu(anchor, items) {
+  const box = h('div', { class: 'menu', role: 'menu' });
+  const layer = h('div', { class: 'layer' }, box);
+  const close = pushLayer(layer);
+  layer.addEventListener('click', (e) => {
+    if (e.target === layer) close();
+  });
+  for (const it of items) {
+    if (it === 'sep') {
+      box.append(h('hr'));
+      continue;
+    }
+    const b = h('button', { class: it.danger ? 'danger' : '', role: 'menuitem', text: it.label });
+    b.addEventListener('click', () => {
+      close();
+      it.action();
+    });
+    box.append(b);
+  }
+  const r = anchor.getBoundingClientRect();
+  const bw = box.offsetWidth;
+  const bh = box.offsetHeight;
+  let left = r.right - bw;
+  if (left < 8) left = Math.min(r.left, window.innerWidth - bw - 8);
+  let top = r.bottom + 6;
+  if (top + bh > window.innerHeight - 8) top = Math.max(8, r.top - bh - 6);
+  box.style.left = `${Math.max(8, left)}px`;
+  box.style.top = `${top}px`;
+  const first = box.querySelector('button');
+  first && first.focus({ preventScroll: true });
+  return close;
+}
+
+function sheet(title, body, { wide = false, done = 'Done', onClose } = {}) {
+  const doneBtn = h('button', { class: 'text-btn done', text: done });
+  const el = h('div', { class: `sheet${wide ? ' wide' : ''}`, role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    h('div', { class: 'sheet-head' }, h('h2', { text: title }), doneBtn),
+    h('div', { class: 'sheet-body' }, body));
+  const layer = h('div', { class: 'layer dim' }, el);
+  const close = pushLayer(layer, onClose);
+  doneBtn.addEventListener('click', close);
+  layer.addEventListener('click', (e) => {
+    if (e.target === layer) close();
+  });
+  return { close, el };
+}
+
+function confirmDialog(message, { ok = 'OK', danger = false } = {}) {
+  return new Promise((resolve) => {
+    let result = false;
+    const okBtn = h('button', { class: `btn ${danger ? 'danger' : 'primary'}`, text: ok });
+    const cancel = h('button', { class: 'btn', text: 'Cancel' });
+    const body = h('div', {}, h('p', { text: message }), h('div', { class: 'btn-row' }, cancel, okBtn));
+    const { close } = sheet('', body, { done: '', onClose: () => resolve(result) });
+    okBtn.addEventListener('click', () => {
+      result = true;
+      close();
+    });
+    cancel.addEventListener('click', close);
+    okBtn.focus();
+  });
+}
+function promptDialog(title, value = '', { ok = 'Save', placeholder = '' } = {}) {
+  return new Promise((resolve) => {
+    let result = null;
+    const input = h('input', { class: 'field', value, placeholder, autocomplete: 'off', spellcheck: 'false' });
+    const okBtn = h('button', { class: 'btn primary', text: ok });
+    const cancel = h('button', { class: 'btn', text: 'Cancel' });
+    const body = h('div', {}, h('div', { class: 'group' }, h('div', { class: 'item' }, input)), h('div', { class: 'btn-row' }, cancel, okBtn));
+    const { close } = sheet(title, body, { done: '', onClose: () => resolve(result) });
+    const submit = () => {
+      result = input.value;
+      close();
+    };
+    okBtn.addEventListener('click', submit);
+    cancel.addEventListener('click', close);
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submit();
+    });
+    setTimeout(() => {
+      input.focus();
+      input.select();
+    }, 30);
+  });
+}
+
+let toastTimer;
+function toast(message, { error = false, action = null, onAction = null, duration = 3500 } = {}) {
+  const el = $('#toast');
+  el.className = `toast${error ? ' error' : ''}`;
+  el.replaceChildren(h('span', { text: message }));
+  if (action) {
+    const b = h('button', { text: action });
+    b.addEventListener('click', () => {
+      el.hidden = true;
+      onAction && onAction();
+    });
+    el.append(b);
+  }
+  if (duration === 0) {
+    const x = h('button', { text: 'Dismiss' });
+    x.addEventListener('click', () => (el.hidden = true));
+    el.append(x);
+  }
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  if (duration) toastTimer = setTimeout(() => (el.hidden = true), duration);
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+function switchRow(label, sub, key) {
+  const input = h('input', { type: 'checkbox', class: 'switch', 'aria-label': label });
+  input.checked = !!state.settings[key];
+  input.addEventListener('change', () => {
+    state.settings[key] = input.checked;
+    saveSettings();
+  });
+  return h('label', { class: 'item' }, h('span', { class: 'grow' }, label, sub ? h('span', { class: 'sub', text: sub }) : null), input);
+}
+function segmented(options, value, onChange) {
+  const wrap = h('div', { class: 'segmented', role: 'group' });
+  for (const [v, label] of options) {
+    const b = h('button', { 'aria-pressed': String(v === value), text: label });
+    b.addEventListener('click', () => {
+      for (const x of wrap.children) x.setAttribute('aria-pressed', 'false');
+      b.setAttribute('aria-pressed', 'true');
+      onChange(v);
+    });
+    wrap.append(b);
+  }
+  return wrap;
+}
+
+async function openSettings() {
+  const body = h('div');
+  sheet('Settings', body);
+  const s = state.settings;
+  body.append(
+    h('div', { class: 'group-label', text: 'Appearance' }),
+    h('div', { class: 'group' },
+      h('div', { class: 'item' }, h('span', { class: 'grow', text: 'Theme' }),
+        segmented([['auto', 'Auto'], ['light', 'Light'], ['dark', 'Dark']], s.theme, (v) => { s.theme = v; saveSettings(); })),
+      h('div', { class: 'item' }, h('span', { class: 'grow', text: 'Text size' }),
+        segmented([[15, 'S'], [17, 'M'], [19, 'L'], [22, 'XL']], s.fontSize, (v) => { s.fontSize = v; saveSettings(); requestAnimationFrame(syncOverlayWidth); })),
+      switchRow('Color-code elements', 'Scene headings, characters and notes get their own colors.', 'colors'),
+    ),
+    h('div', { class: 'group-label', text: 'Writing' }),
+    h('div', { class: 'group' },
+      switchRow('Smart Return', 'Return adds the right spacing after each element. Shift-Return adds a plain line.', 'smartEnter'),
+      switchRow('Auto-capitalize', 'Scene headings and character names.', 'autoCaps'),
+    ),
+    h('div', { class: 'group-label', text: 'Pages' }),
+    h('div', { class: 'group' },
+      switchRow('Automatic (CONT’D)', 'When a character keeps talking after action.', 'autoContd'),
+      switchRow('Scene numbers', null, 'sceneNumbers'),
+      switchRow('Bold scene headings', null, 'boldScenes'),
+      switchRow('Extra space before scenes', null, 'doubleSpaceScenes'),
+      switchRow('Show title page', null, 'titlePage'),
+    ),
+  );
+
+  // Sync
+  const syncGroup = h('div', { class: 'group' });
+  body.append(h('div', { class: 'group-label', text: 'Sync between Mac and iPad' }), syncGroup);
+  const cfg = state.syncCfg;
+  if (cfg && cfg.token) {
+    const now = h('button', { class: 'item accent', text: 'Sync Now' });
+    now.addEventListener('click', () => runSync({ manual: true }));
+    const off = h('button', { class: 'item danger', text: 'Turn Off Sync on This Device' });
+    off.addEventListener('click', async () => {
+      if (!(await confirmDialog('Turn off sync on this device? Your scripts stay here and on GitHub.', { ok: 'Turn Off' }))) return;
+      await sync.clearConfig();
+      state.syncCfg = null;
+      updateSyncButton();
+      closeTopLayer();
+      toast('Sync is off on this device.');
+    });
+    syncGroup.append(
+      h('div', { class: 'item' }, h('span', { class: 'grow' }, `Connected to ${cfg.repo}`, h('span', { class: 'sub', text: cfg.lastSyncAt ? `Last synced ${ago(cfg.lastSyncAt)}.` : 'Not synced yet.' }))),
+      now, off);
+  } else {
+    const set = h('button', { class: 'item accent', text: 'Set Up Sync…' });
+    set.addEventListener('click', () => openSyncSetup());
+    syncGroup.append(h('div', { class: 'item' }, h('span', { class: 'grow' }, 'Keep scripts the same on both devices', h('span', { class: 'sub', text: 'Free, through a private GitHub repository you own. Works whenever you’re online; you can keep writing offline.' }))), set);
+  }
+
+  // Data
+  const persisted = state.persisted === 'granted';
+  const offline = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+  const backupBtn = h('button', { class: 'item accent', text: 'Back Up Everything…' });
+  backupBtn.addEventListener('click', () => exportBackup());
+  const importBtn = h('button', { class: 'item accent', text: 'Import a File…' });
+  importBtn.addEventListener('click', () => pickFile());
+  body.append(
+    h('div', { class: 'group-label', text: 'Your data' }),
+    h('div', { class: 'group' },
+      backupBtn,
+      importBtn,
+      h('div', { class: 'item' }, h('span', { class: 'grow', text: 'Last backup' }), h('span', { class: 'value', text: state.lastBackupAt ? longDate(state.lastBackupAt) : 'Never' })),
+      h('div', { class: 'item' }, h('span', { class: 'grow', text: 'Works offline' }), h('span', { class: 'value', text: offline ? 'Yes' : 'After next launch' })),
+      h('div', { class: 'item' }, h('span', { class: 'grow', text: 'Protected from clearing' }), h('span', { class: 'value', text: persisted ? 'Yes' : isIOS ? 'Use Home Screen app' : 'Not yet' })),
+    ),
+    h('p', { class: 'group-foot', text: 'Scripts are stored on this device. Import accepts .fountain, .fdx (Final Draft), .txt and Qalam backups. Importing never deletes anything.' }),
+  );
+  const help = h('button', { class: 'item accent', text: 'Help & Fountain Guide' });
+  help.addEventListener('click', () => openHelp());
+  body.append(h('div', { class: 'group-label', text: 'About' }), h('div', { class: 'group' }, help, h('div', { class: 'item' }, h('span', { class: 'grow', text: 'Version' }), h('span', { class: 'value', text: APP_VERSION }))));
+}
+
+function openSyncSetup() {
+  const repo = h('input', { class: 'field', placeholder: 'owner/qalam-scripts', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', value: (state.syncCfg && state.syncCfg.repo) || '' });
+  const token = h('input', { class: 'field', type: 'password', placeholder: 'github_pat_…', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false' });
+  const status = h('p', { class: 'group-foot' });
+  const connect = h('button', { class: 'btn primary', text: 'Connect' });
+  const body = h('div', {},
+    h('p', { text: 'Sync keeps your scripts the same on your Mac and iPad. It uses a private GitHub repository, which is free. Your scripts never go anywhere else.' }),
+    h('div', { class: 'group' },
+      h('label', { class: 'item' }, h('span', { class: 'field-label', text: 'Repository' }), repo),
+      h('label', { class: 'item' }, h('span', { class: 'field-label', text: 'Access key' }), token)),
+    status,
+    h('div', { class: 'btn-row' }, connect),
+    h('div', { class: 'group-label', text: 'How to get these (once)' }),
+    h('div', { class: 'group' }, h('div', { class: 'item' }, h('span', { class: 'grow', html:
+      '1. On github.com, create a <b>private</b> repository, for example <span class="mono">qalam-scripts</span>.<br>' +
+      '2. Open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com › Settings › Developer settings › Fine-grained tokens</a> and generate a token. Under “Repository access” pick only that repository; under “Permissions” set <b>Contents</b> to <b>Read and write</b>.<br>' +
+      '3. Paste the repository name and the token here. On your other device, do the same with the same token (copy on the Mac, paste on the iPad).' }))),
+  );
+  const { close } = sheet('Set Up Sync', body);
+  connect.addEventListener('click', async () => {
+    const cfg = { repo: repo.value, token: token.value.trim() };
+    if (!cfg.token) {
+      status.textContent = 'Paste the access key first.';
+      return;
+    }
+    connect.disabled = true;
+    status.textContent = 'Connecting…';
+    try {
+      const { repo: clean } = await sync.testConnection(cfg);
+      cfg.repo = clean;
+      await sync.saveConfig(cfg);
+      state.syncCfg = cfg;
+      close();
+      closeTopLayer();
+      updateSyncButton();
+      await runSync({ manual: true });
+    } catch (e) {
+      status.textContent = e.message;
+      connect.disabled = false;
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Sync
+// ---------------------------------------------------------------------------
+let syncing = false;
+function updateSyncButton() {
+  const on = !!(state.syncCfg && state.syncCfg.token);
+  const b = $('#syncBtn');
+  b.hidden = !on;
+  if (on) b.title = state.syncCfg.lastSyncAt ? `Sync now (last synced ${ago(state.syncCfg.lastSyncAt)})` : 'Sync now';
+}
+const scheduleAutoSync = debounce(() => runSync(), 90000);
+async function runSync({ manual = false } = {}) {
+  const cfg = state.syncCfg;
+  if (!cfg || !cfg.token) {
+    if (manual) openSyncSetup();
+    return;
+  }
+  if (syncing) return;
+  if (!navigator.onLine && !manual) return;
+  syncing = true;
+  $('#syncBtn').classList.add('spinning');
+  try {
+    await saveNow();
+    const r = await sync.syncNow(cfg, { device: deviceName() });
+    state.syncCfg = { ...cfg, lastSyncAt: r.at };
+    await reloadFromDB();
+    let msg = 'Synced.';
+    if (r.fromRemote) msg = `Synced. ${plural(r.fromRemote, 'script')} updated from your other device.`;
+    if (r.conflicts) msg += ` ${plural(r.conflicts, 'script')} changed on both devices; the other copy is in Versions.`;
+    if (manual || r.fromRemote || r.conflicts) toast(msg, { duration: r.conflicts ? 8000 : 3500 });
+  } catch (e) {
+    if (manual || !e.offline) toast(e.message, { error: !e.offline, duration: 6000 });
+  } finally {
+    syncing = false;
+    $('#syncBtn').classList.remove('spinning');
+    updateSyncButton();
+  }
+}
+window.addEventListener('online', () => runSync());
+
+// ---------------------------------------------------------------------------
+// Export & import
+// ---------------------------------------------------------------------------
+function deliverFile(blob, filename, { title = 'Ready', sheetBody = null } = {}) {
+  const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+  const canShare = !!(navigator.canShare && navigator.canShare({ files: [file] }));
+  const body = sheetBody || h('div');
+  body.replaceChildren();
+  const share = h('button', { class: 'btn primary', text: isIOS ? 'Share or Save…' : 'Share…' });
+  const save = h('button', { class: `btn${canShare && isIOS ? '' : ' primary'}`, text: isIOS ? 'Download' : 'Save to Downloads' });
+  share.addEventListener('click', async () => {
+    try {
+      await navigator.share({ files: [file], title: filename });
+    } catch (e) {
+      if (e.name !== 'AbortError') toast('Sharing did not work here. Use Download instead.', { error: true });
+    }
+  });
+  save.addEventListener('click', () => {
+    const url = URL.createObjectURL(file);
+    const a = h('a', { href: url, download: filename });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  });
+  body.append(
+    h('div', { class: 'group' }, h('div', { class: 'item' }, h('span', { class: 'grow' }, filename, h('span', { class: 'sub', text: `${Math.max(1, Math.round(blob.size / 1024))} KB` })))),
+    h('p', { class: 'group-foot', text: isIOS ? 'Choose “Save to Files” to keep it in iCloud Drive, or AirDrop it to your Mac.' : 'AirDrop it to your iPad from the Share menu, or save it to iCloud Drive.' }),
+    h('div', { class: 'btn-row' }, ...(canShare ? (isIOS ? [share, save] : [save, share]) : [save])),
+  );
+  if (!sheetBody) sheet(title, body);
+}
+
+function openExport() {
+  const s = state.current;
+  if (!s) return;
+  const body = h('div');
+  sheet('Export', body);
+  const choice = (badge, label, sub, fn) => {
+    const b = h('button', { class: 'item big-choice' }, h('span', { class: 'badge', text: badge }), h('span', { class: 'grow' }, label, h('span', { class: 'sub', text: sub })));
+    b.addEventListener('click', fn);
+    return b;
+  };
+  const base = safeFileName(scriptName(s));
+  const busy = (msg) => body.replaceChildren(h('p', { class: 'group-foot', text: msg }));
+  body.append(h('div', { class: 'group' },
+    choice('PDF', 'Screenplay PDF', 'Formatted pages to print, submit or share.', async () => {
+      busy('Preparing your PDF…');
+      try {
+        await saveNow();
+        const ts = typeset(s.text, layoutOptions(false));
+        const blob = await buildPDF(ts, { title: scriptName(s), includeTitlePage: state.settings.titlePage });
+        deliverFile(blob, `${base}.pdf`, { sheetBody: body });
+      } catch (e) {
+        busy(`The PDF could not be made: ${e.message}`);
+      }
+    }),
+    choice('FDX', 'Final Draft', 'Opens in Final Draft and most screenwriting apps.', () => {
+      deliverFile(new Blob([toFDX(s.text)], { type: 'application/xml' }), `${base}.fdx`, { sheetBody: body });
+    }),
+    choice('TXT', 'Fountain', 'Plain text that any screenwriting app can read.', () => {
+      deliverFile(new Blob([s.text], { type: 'text/plain' }), `${base}.fountain`, { sheetBody: body });
+    }),
+  ), h('div', { class: 'group-label', text: 'Everything' }), h('div', { class: 'group' },
+    choice('ALL', 'Back up all scripts', 'Every script, folder and version in one file. Restore it on your Mac or iPad.', () => exportBackup(body)),
+  ));
+}
+
+async function exportBackup(sheetBody = null) {
+  await saveNow();
+  const data = await db.exportAll();
+  const stamp = new Date().toISOString().slice(0, 10);
+  const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+  state.lastBackupAt = Date.now();
+  await db.setMeta('lastBackupAt', state.lastBackupAt);
+  renderList();
+  deliverFile(blob, `Qalam backup ${stamp}.json`, { title: 'Back Up', sheetBody });
+}
+
+function pickFile() {
+  const input = $('#fileInput');
+  input.value = '';
+  input.multiple = true;
+  input.onchange = () => importFiles([...input.files]);
+  input.click();
+}
+async function importFiles(files) {
+  for (const f of files) {
+    try {
+      const text = await f.text();
+      if (/\.json$/i.test(f.name) || /^\s*\{/.test(text)) {
+        const data = JSON.parse(text);
+        await saveNow();
+        const r = await db.importAll(data);
+        await reloadFromDB();
+        toast(`Backup restored: ${r.added} added, ${r.updated} updated. Nothing was deleted.`, { duration: 6000 });
+        continue;
+      }
+      if (/\.fdx$/i.test(f.name) || /<FinalDraft/i.test(text.slice(0, 3000))) {
+        const fountain = fromFDX(text);
+        await createScript(fountain, { name: /^\s*title\s*:/im.test(fountain) ? null : f.name.replace(/\.[^.]+$/, '') });
+        toast(`Imported “${f.name}”.`);
+        continue;
+      }
+      const clean = text.replace(/\r\n?/g, '\n').replace(/^﻿/, '');
+      await createScript(clean, { name: /^\s*title\s*:/im.test(clean.slice(0, 500)) ? null : f.name.replace(/\.[^.]+$/, '') });
+      toast(`Imported “${f.name}”.`);
+    } catch (e) {
+      toast(`Could not import “${f.name}”: ${e.message}`, { error: true, duration: 6000 });
+    }
+  }
+}
+document.addEventListener('dragover', (e) => e.preventDefault());
+document.addEventListener('drop', (e) => {
+  e.preventDefault();
+  if (e.dataTransfer && e.dataTransfer.files.length) importFiles([...e.dataTransfer.files]);
+});
+
+// ---------------------------------------------------------------------------
+// Versions
+// ---------------------------------------------------------------------------
+async function openVersions() {
+  const s = state.current;
+  if (!s) return;
+  await saveNow();
+  const body = h('div');
+  const { close } = sheet('Versions', body);
+  const render = async () => {
+    const snaps = await db.snapshotsFor(s.id);
+    const saveBtn = h('button', { class: 'item accent', text: 'Save a Version Now' });
+    saveBtn.addEventListener('click', async () => {
+      await saveNow();
+      await db.addSnapshot(s, { label: 'Saved by you' });
+      lastVersionText.set(s.id, s.text);
+      toast('Version saved.');
+      render();
+    });
+    const list = h('div', { class: 'group' });
+    if (!snaps.length) list.append(h('div', { class: 'item' }, h('span', { class: 'grow sub', text: 'No versions yet. Qalam saves one automatically as you work, and before every restore.' })));
+    for (const snap of snaps) {
+      const b = h('button', { class: 'item' }, h('span', { class: 'grow' }, longDate(snap.createdAt), h('span', { class: 'sub', text: `${snap.label || (snap.auto ? 'Saved automatically' : 'Version')}, ${plural(wordCount(snap.text), 'word')}` })), icon('more'));
+      b.querySelector('svg').style.color = 'var(--muted)';
+      b.addEventListener('click', () => menu(b, [
+        { label: 'Restore This Version', action: async () => {
+          const ok = await confirmDialog('Replace the current text with this version? The current text is saved as a version first.', { ok: 'Restore' });
+          if (!ok) return;
+          await saveNow();
+          await db.addSnapshot(s, { label: 'Before restoring' });
+          insertText(snap.text, 0, editor.value.length);
+          await saveNow();
+          close();
+          toast('Version restored. Undo is in Versions.');
+        } },
+        { label: 'Export as Fountain', action: () => deliverFile(new Blob([snap.text], { type: 'text/plain' }), `${safeFileName(scriptName(s))} ${new Date(snap.createdAt).toISOString().slice(0, 10)}.fountain`) },
+        { label: 'Copy as New Script', action: async () => {
+          close();
+          await createScript(snap.text, { name: `${scriptName(s)} (${shortDate(snap.createdAt)})` });
+        } },
+        'sep',
+        { label: 'Delete Version…', danger: true, action: async () => {
+          if (!(await confirmDialog('Delete this version?', { ok: 'Delete', danger: true }))) return;
+          await db.del('snapshots', snap.id);
+          render();
+        } },
+      ]));
+      list.append(b);
+    }
+    body.replaceChildren(h('div', { class: 'group' }, saveBtn), h('div', { class: 'group-label', text: 'Saved versions' }), list,
+      h('p', { class: 'group-foot', text: 'Automatic versions: the newest 40 are kept. Versions you save are kept until you delete them.' }));
+  };
+  render();
+}
+
+// ---------------------------------------------------------------------------
+// Scenes & characters navigator
+// ---------------------------------------------------------------------------
+function characterStats(parsed) {
+  const stats = new Map();
+  let scene = 0;
+  const add = (tok) => {
+    const st = stats.get(tok.name) || { name: tok.name, speeches: 0, words: 0, scenes: new Set(), first: tok.src };
+    st.speeches++;
+    for (const c of tok.content) if (c.type === 'dialogue') st.words += wordCount(c.text);
+    st.scenes.add(scene);
+    stats.set(tok.name, st);
+  };
+  for (const tok of parsed.tokens) {
+    if (tok.type === 'scene') scene++;
+    else if (tok.type === 'dialogue') add(tok);
+    else if (tok.type === 'dual') {
+      add(tok.left);
+      add(tok.right);
+    }
+  }
+  return [...stats.values()].sort((a, b) => b.words - a.words);
+}
+
+function openNavigator(tab = 'scenes') {
+  refresh({ now: true });
+  const body = h('div');
+  const { close } = sheet('Navigator', body, { wide: true });
+  const content = h('div');
+  const pageOf = (src) => {
+    let n = 1;
+    for (const p of state.ts.pages) {
+      if (p.srcMin <= src) n = p.number;
+      else break;
+    }
+    return n;
+  };
+  const show = (which) => {
+    const grp = h('div', { class: 'group' });
+    if (which === 'scenes') {
+      let n = 0;
+      const items = state.parsed.scenes;
+      if (!items.length) grp.append(h('div', { class: 'item' }, h('span', { class: 'grow sub', text: 'No scenes yet. Start a line with INT. or EXT. to add one.' })));
+      const caret = state.caretLine;
+      let currentIdx = -1;
+      items.forEach((it, i) => {
+        if (it.src <= caret) currentIdx = i;
+      });
+      items.forEach((it, i) => {
+        const isScene = it.kind === 'scene';
+        if (isScene) n++;
+        const b = h('button', { class: `item scene-item${isScene ? '' : ' section'}${i === currentIdx ? ' current' : ''}` },
+          h('span', { class: 'num', text: isScene ? (it.number || String(n)) : '' }),
+          h('span', { class: 'txt', text: it.text || '(untitled section)' }),
+          h('span', { class: 'value', text: `p. ${pageOf(it.src)}` }));
+        b.addEventListener('click', () => {
+          close();
+          jumpToLine(it.src);
+        });
+        grp.append(b);
+      });
+    } else {
+      const stats = characterStats(state.parsed);
+      const max = Math.max(1, ...stats.map((s) => s.words));
+      if (!stats.length) grp.append(h('div', { class: 'item' }, h('span', { class: 'grow sub', text: 'No characters yet. Type a name in capitals with dialogue under it.' })));
+      for (const st of stats) {
+        const b = h('button', { class: 'item' },
+          h('span', { class: 'grow' }, h('span', { class: 'mono', text: st.name }),
+            h('span', { class: 'sub', text: `${plural(st.speeches, 'speech', 'speeches')}, ${plural(st.words, 'word')}, in ${plural(st.scenes.size, 'scene')}` }),
+            h('div', { class: 'bar', style: `width:${Math.max(4, (st.words / max) * 100)}%;margin-top:6px` })));
+        b.addEventListener('click', () => {
+          close();
+          openFind(st.name);
+        });
+        grp.append(b);
+      }
+    }
+    const st = state.ts.stats;
+    content.replaceChildren(grp, h('p', { class: 'group-foot', text: `${plural(st.scenes, 'scene')}, ${plural(st.pages, 'page')}, ${plural(st.words, 'word')}. About ${plural(st.minutes, 'minute')} of screen time.` }));
+  };
+  body.append(h('div', { style: 'display:flex;justify-content:center;margin:4px 0 12px' },
+    segmented([['scenes', 'Scenes'], ['characters', 'Characters']], tab, show)), content);
+  show(tab);
+}
+
+// ---------------------------------------------------------------------------
+// Title page form
+// ---------------------------------------------------------------------------
+function openTitlePage() {
+  const parsed = parse(editor.value);
+  const get = (...keys) => {
+    const f = parsed.titlePage.find((x) => keys.includes(x.key));
+    return f ? f.values.join('\n') : '';
+  };
+  const fields = [
+    ['Title', 'title', get('title')],
+    ['Credit', 'credit', get('credit') || 'Written by'],
+    ['Author', 'author', get('author', 'authors')],
+    ['Source', 'source', get('source')],
+    ['Draft date', 'draft date', get('draft date', 'date')],
+    ['Contact', 'contact', get('contact', 'contact info')],
+  ];
+  const inputs = {};
+  const grp = h('div', { class: 'group' });
+  for (const [label, key, val] of fields) {
+    const multi = key === 'contact';
+    const input = multi
+      ? h('textarea', { class: 'field', rows: '3', placeholder: 'Email, phone', style: 'resize:none;font:inherit' })
+      : h('input', { class: 'field', placeholder: key === 'source' ? 'Based on…' : key === 'draft date' ? new Date().toLocaleDateString([], { month: 'long', year: 'numeric' }) : '' });
+    input.value = val;
+    inputs[key] = input;
+    grp.append(h('label', { class: 'item' }, h('span', { class: 'field-label', text: label }), input));
+  }
+  const save = h('button', { class: 'btn primary', text: 'Save Title Page' });
+  const body = h('div', {}, grp, h('p', { class: 'group-foot', text: 'This writes the title page at the top of your script in Fountain, so it travels with the file.' }), h('div', { class: 'btn-row' }, save));
+  const { close } = sheet('Title Page', body);
+  save.addEventListener('click', () => {
+    const lines = [];
+    for (const [label, key] of fields) {
+      const v = inputs[key].value.trim();
+      if (!v) continue;
+      const name = label === 'Draft date' ? 'Draft date' : label;
+      const parts = v.split('\n').map((x) => x.trim()).filter(Boolean);
+      if (parts.length > 1 || key === 'contact') lines.push(`${name}:`, ...parts.map((p) => `    ${p}`));
+      else lines.push(`${name}: ${parts[0]}`);
+    }
+    const onlyCredit = lines.length === 1 && /^Credit:/.test(lines[0]);
+    const block = lines.length && !onlyCredit ? `${lines.join('\n')}\n\n` : '';
+    // Replace the existing title page (its lines, then the blank lines after it).
+    const types = parse(editor.value).lineTypes;
+    const all = editor.value.split('\n');
+    let end = 0;
+    if (types.includes('title')) {
+      let i = 0;
+      while (i < all.length && types[i] !== 'title') i++;
+      while (i < all.length && types[i] === 'title') i++;
+      while (i < all.length && all[i].trim() === '') i++;
+      end = all.slice(0, i).join('\n').length + (i > 0 && i < all.length ? 1 : 0);
+    }
+    insertText(block, 0, end);
+    close();
+    toast('Title page saved.');
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Help
+// ---------------------------------------------------------------------------
+function openHelp() {
+  const row = (a, b) => `<tr><td>${a}</td><td>${b}</td></tr>`;
+  const k = (s) => `<span class="kbd">${s}</span>`;
+  const body = h('div', { html: `
+    <p>Qalam uses <b>Fountain</b>: plain text that turns into a formatted screenplay as you type. Tap the page icon to see your pages.</p>
+    <div class="group-label">Writing</div>
+    <div class="group"><table class="cheat">
+      ${row('Scene heading', '<code>INT. KITCHEN - NIGHT</code><br>Start a line with INT. or EXT.')}
+      ${row('Action', 'Just type. Leave a blank line between paragraphs.')}
+      ${row('Character', '<code>AMINA</code><br>A name in capitals, with dialogue on the next line.')}
+      ${row('Dialogue', 'The lines right under the name.')}
+      ${row('Parenthetical', '<code>(quietly)</code> on its own line under the name.')}
+      ${row('Transition', '<code>CUT TO:</code><br>Capitals ending in TO:, or start with &gt;')}
+      ${row('Centered', '<code>&gt; THE END &lt;</code>')}
+      ${row('Two people at once', 'Add <code>^</code> after the second name: <code>YUSUF ^</code>')}
+      ${row('Emphasis', '<code>**bold**</code> <code>*italic*</code> <code>_underline_</code>')}
+      ${row('Note to self', '<code>[[check this]]</code> is never printed.')}
+      ${row('Hide text', '<code>/* draft idea */</code> is never printed.')}
+      ${row('Acts and outline', '<code># Act One</code> and <code>= summary</code> show in the Navigator only.')}
+      ${row('New page', '<code>===</code> on its own line.')}
+      ${row('Force an element', '<code>!</code> action, <code>@</code> character, <code>.</code> scene heading')}
+      ${row('Title page', 'More › Title Page, or type <code>Title:</code>, <code>Author:</code> at the very top.')}
+    </table></div>
+    <div class="group-label">Arabic and Urdu</div>
+    <div class="group"><div class="item"><span class="grow">Type Arabic or Urdu anywhere. Each line runs right to left on its own, in the editor, the pages and the PDF. Arabic script has no capitals, so start a character name with <code>@</code>: <code>@أمينة</code></span></div></div>
+    <div class="group-label">Keys</div>
+    <div class="group"><table class="cheat">
+      ${row(k('Tab'), 'Change element: empty line → character → INT. → EXT. Under a name: add a (parenthetical). Accepts a suggestion.')}
+      ${row(k('Return'), 'Adds the right spacing for the next element.')}
+      ${row(`${k('Shift')} ${k('Return')}`, 'A plain new line.')}
+      ${row(`${k('⌘')} ${k('B')} ${k('I')} ${k('U')}`, 'Bold, italic, underline.')}
+      ${row(`${k('⌘')} ${k('F')}`, 'Find and replace.')}
+      ${row(`${k('⌘')} ${k('⇧')} ${k('P')}`, 'Show or hide pages.')}
+      ${row(`${k('⌘')} ${k('P')}`, 'Export a PDF.')}
+      ${row(`${k('⌘')} ${k('⇧')} ${k('S')}`, 'Save a version.')}
+      ${row(`${k('⌘')} ${k('\\')}`, 'Show or hide the script list.')}
+    </table></div>
+    <div class="group-label">Offline and your data</div>
+    <div class="group"><div class="item"><span class="grow">
+      Install Qalam: on iPad, open it in Safari, tap Share › <b>Add to Home Screen</b>. On Mac, in Safari choose File › <b>Add to Dock</b>.<br><br>
+      Always write in the installed app. Safari tabs keep separate storage. Deleting the Home Screen icon deletes its scripts, so back up or sync first.<br><br>
+      Before a trip, open the app once with internet, then test it in Airplane Mode.
+    </span></div></div>
+  ` });
+  sheet('Help', body, { wide: true });
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard bar (iPad) and the visible viewport
+// ---------------------------------------------------------------------------
+function insertScenePrefix(prefix) {
+  const info = lineInfo();
+  if (info.text.trim() === '') {
+    const needBlank = info.idx > 0 && !isBlankLine(info.idx - 1);
+    insertText((needBlank ? '\n' : '') + prefix, info.start, info.end);
+  } else {
+    insertText(prefix);
+  }
+  updateSuggestions(true);
+}
+function kbAction(key) {
+  if (key === 'hide') return editor.blur();
+  if (key === 'tab') return handleTab(false);
+  if (key === 'INT. ' || key === 'EXT. ') return insertScenePrefix(key);
+  insertText(key);
+}
+for (const b of document.querySelectorAll('#kbbar button[data-key]')) {
+  const fire = (e) => {
+    e.preventDefault();
+    kbAction(b.dataset.key);
+  };
+  b.addEventListener('touchstart', fire, { passive: false });
+  b.addEventListener('mousedown', fire);
+}
+
+function setupViewport() {
+  const vv = window.visualViewport;
+  const root = document.documentElement.style;
+  const update = () => {
+    if (vv) {
+      root.setProperty('--vvh', `${Math.round(vv.height)}px`);
+      root.setProperty('--vvtop', `${Math.round(vv.offsetTop)}px`);
+    }
+    syncOverlayWidth();
+    updateZoom();
+    if (!suggestEl.hidden) positionSuggestions();
+  };
+  if (vv) {
+    vv.addEventListener('resize', update);
+    vv.addEventListener('scroll', update);
+  }
+  window.addEventListener('resize', update);
+  new ResizeObserver(() => {
+    syncOverlayWidth();
+    updateZoom();
+  }).observe(editor);
+  update();
+}
+
+// ---------------------------------------------------------------------------
+// Global shortcuts
+// ---------------------------------------------------------------------------
+document.addEventListener('keydown', (e) => {
+  const mod = e.metaKey || e.ctrlKey;
+  if (e.key === 'Escape') {
+    if (closeTopLayer()) return e.preventDefault();
+    if (state.find) {
+      closeFind();
+      editor.focus();
+      return;
+    }
+  }
+  if (!mod) return;
+  const k = e.key.toLowerCase();
+  if (k === '\\') { e.preventDefault(); setSidebar(app.dataset.sidebar !== 'open'); }
+  else if (k === 'f' && !e.shiftKey) { e.preventDefault(); openFind(); }
+  else if (k === 'g') { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1); }
+  else if (k === 'p' && e.shiftKey) { e.preventDefault(); setPreview(!state.preview); }
+  else if (k === 'p') { e.preventDefault(); openExport(); }
+  else if (k === 's' && e.shiftKey) {
+    e.preventDefault();
+    const s = state.current;
+    if (s) saveNow().then(() => db.addSnapshot(s, { label: 'Saved by you' })).then(() => toast('Version saved.'));
+  } else if (k === 's') { e.preventDefault(); saveNow().then(() => toast('Saved on this device.')); }
+});
+
+// ---------------------------------------------------------------------------
+// Lifecycle: save when leaving, versions, service worker
+// ---------------------------------------------------------------------------
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    rememberView();
+    saveNow();
+    maybeAutoVersion(state.current);
+  } else if (state.syncCfg && state.syncCfg.token && Date.now() - (state.syncCfg.lastSyncAt || 0) > 60000) {
+    runSync();
+  }
+});
+window.addEventListener('pagehide', () => saveNow());
+setInterval(() => {
+  if (state.current && document.visibilityState === 'visible') maybeAutoVersion(state.current);
+}, 10 * 60 * 1000);
+
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').then((reg) => {
+    const onWaiting = (worker) => {
+      toast('A new version of Qalam is ready.', {
+        action: 'Update', duration: 0,
+        onAction: async () => {
+          await saveNow();
+          worker.postMessage('skipWaiting');
+        },
+      });
+    };
+    if (reg.waiting && hadController) onWaiting(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const w = reg.installing;
+      if (!w) return;
+      w.addEventListener('statechange', () => {
+        if (w.state === 'installed' && navigator.serviceWorker.controller) onWaiting(w);
+      });
+    });
+    setInterval(() => navigator.onLine && reg.update().catch(() => {}), 60 * 60 * 1000);
+  }).catch(() => {});
+  navigator.serviceWorker.ready.then(async () => {
+    if (!hadController && !(await db.getMeta('offlineReadyShown', false))) {
+      toast('Qalam is ready to use offline.');
+      db.setMeta('offlineReadyShown', true);
+    }
+  });
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloading || !hadController) return;
+    reloading = true;
+    location.reload();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Sample script (first launch)
+// ---------------------------------------------------------------------------
+const SAMPLE = `Title: The Window Seat
+Credit: Written by
+Author: Your Name
+Draft date: December 2026
+
+[[Welcome to Qalam. This sample shows how Fountain works. Tap the page icon to see it formatted, or delete it and write your own. Help is in the ••• menu.]]
+
+FADE IN:
+
+INT. AIRPLANE CABIN - NIGHT
+
+Rows of sleeping passengers. Every reading light is off but one.
+
+AMINA (20s), hoodie up, types on an iPad propped against the tray table. A half-eaten bag of pretzels balances on her knee.
+
+The plane DIPS. Pretzels scatter across the aisle.
+
+AMINA
+(under her breath)
+Not the pretzels.
+
+Across the aisle, YUSUF (70s) opens one eye.
+
+YUSUF
+Writing something?
+
+AMINA
+Trying to. My film class wants a short script.
+
+She looks at the screen. A blinking cursor. Nothing else.
+
+AMINA
+I have a title. That's it.
+
+YUSUF
+A title is a door. Now you walk through it.
+
+He closes his eye, satisfied.
+
+INT. AIRPLANE CABIN - LATER
+
+Amina types steadily now. Yusuf snores softly.
+
+A FLIGHT ATTENDANT stops at their row.
+
+FLIGHT ATTENDANT
+Tea or coffee?
+
+AMINA
+Tea, please.
+
+YUSUF ^
+Tea. Always tea.
+
+Amina laughs, then leans toward Yusuf.
+
+AMINA
+(in Urdu)
+شکریہ، انکل۔
+
+YUSUF
+You will finish it before we land, إن شاء الله.
+
+CUT TO:
+
+EXT. SKY ABOVE THE CLOUDS - DAWN
+
+The plane glides into gold light.
+
+> THE BEGINNING <
+`;
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+async function init() {
+  try {
+    await loadData();
+  } catch (e) {
+    document.body.innerHTML = `<p style="padding:40px;font:16px -apple-system,sans-serif">Qalam could not open its storage: ${esc(e.message)}. If you are in a private window, open Qalam in a normal window.</p>`;
+    return;
+  }
+  app.dataset.sidebar = window.innerWidth >= 900 ? 'open' : 'closed';
+  app.dataset.preview = 'off';
+  setupViewport();
+  const id = await db.getMeta('currentId', null);
+  const target = state.scripts.get(id) && !state.scripts.get(id).deletedAt ? id : (aliveScripts()[0] || {}).id;
+  if (target) await openScript(target, { focus: !isTouch });
+  else await createScript('');
+  const savedPreview = await db.getMeta('preview', null);
+  if (savedPreview === true || (savedPreview === null && window.innerWidth >= 1400)) setPreview(true, { remember: false });
+  renderList();
+  updateSyncButton();
+  registerServiceWorker();
+  db.requestPersistence().then((s) => (state.persisted = s));
+  setTimeout(warmUp, 2500);
+  if (state.syncCfg && state.syncCfg.token) runSync();
+}
+init();

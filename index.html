@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Qalam</title>
+  <meta name="description" content="Write screenplays on iPad and Mac, online or off.">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1c1c1e" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Qalam">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="preload" href="fonts/CourierPrime-Regular.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="M9.5 4.5v15"/></symbol>
+      <symbol id="i-compose" viewBox="0 0 24 24"><path d="M11 4.5H7a3 3 0 0 0-3 3v9.5a3 3 0 0 0 3 3h9.5a3 3 0 0 0 3-3v-4"/><path d="M17.8 3.6a1.9 1.9 0 0 1 2.7 2.7l-8 8-3.4.8.8-3.5z"/></symbol>
+      <symbol id="i-share" viewBox="0 0 24 24"><path d="M8 9H6.5A1.5 1.5 0 0 0 5 10.5v8A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5v-8A1.5 1.5 0 0 0 17.5 9H16"/><path d="M12 14V3.5M8.5 7 12 3.5 15.5 7"/></symbol>
+      <symbol id="i-pages" viewBox="0 0 24 24"><path d="M7 3h7l5 5v11.5A1.5 1.5 0 0 1 17.5 21h-10.5A1.5 1.5 0 0 1 5.5 19.5v-15A1.5 1.5 0 0 1 7 3z"/><path d="M14 3v5h5M9 12.5h6M9 16h4"/></symbol>
+      <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6.5h11M9 12h11M9 17.5h11"/><circle cx="4.75" cy="6.5" r=".9"/><circle cx="4.75" cy="12" r=".9"/><circle cx="4.75" cy="17.5" r=".9"/></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="8" cy="12" r=".6"/><circle cx="12" cy="12" r=".6"/><circle cx="16" cy="12" r=".6"/></symbol>
+      <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+      <symbol id="i-sync" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.3L4 8.5"/><path d="M4 4v4.5h4.5"/><path d="M4 13a8 8 0 0 0 14.3 4.3L20 15.5"/><path d="M20 20v-4.5h-4.5"/></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+      <symbol id="i-kbd" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="11" rx="2"/><path d="M6 8h.01M9.5 8h.01M13 8h.01M16.5 8h.01M7.5 11.5h9M9 19l3 2.5 3-2.5"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5A2 2 0 0 1 5.5 5.5h3.6l2 2.2h7.4a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></symbol>
+    </defs>
+  </svg>
+
+  <div id="app" class="app" data-sidebar="open">
+    <aside id="sidebar" class="sidebar" aria-label="Scripts">
+      <div class="sb-head">
+        <h1 class="sb-title">Scripts</h1>
+        <button class="icon-btn" id="newScriptBtn" aria-label="New script" title="New script"><svg><use href="#i-compose"/></svg></button>
+      </div>
+      <label class="search">
+        <svg aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="search" type="search" placeholder="Search" autocomplete="off" autocorrect="off" spellcheck="false">
+      </label>
+      <nav id="list" class="list"></nav>
+      <div class="sb-foot">
+        <button class="text-btn" id="newFolderBtn">New Folder</button>
+        <div class="sb-foot-right">
+          <button class="icon-btn small" id="syncBtn" aria-label="Sync now" title="Sync now" hidden><svg><use href="#i-sync"/></svg></button>
+          <button class="icon-btn small" id="settingsBtn" aria-label="Settings" title="Settings"><svg><use href="#i-gear"/></svg></button>
+        </div>
+      </div>
+    </aside>
+    <div class="scrim" id="scrim"></div>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn" id="sidebarBtn" aria-label="Show or hide scripts" title="Scripts (⌘\)"><svg><use href="#i-sidebar"/></svg></button>
+        <div class="doc-meta">
+          <button id="docTitle" class="doc-title" title="Rename">Untitled</button>
+          <div id="docStats" class="doc-stats"></div>
+        </div>
+        <div class="top-actions">
+          <button class="icon-btn" id="scenesBtn" aria-label="Scenes and characters" title="Scenes"><svg><use href="#i-list"/></svg></button>
+          <button class="icon-btn" id="previewBtn" aria-label="Show pages" aria-pressed="false" title="Pages (⌘⇧P)"><svg><use href="#i-pages"/></svg></button>
+          <button class="icon-btn" id="shareBtn" aria-label="Export" title="Export"><svg><use href="#i-share"/></svg></button>
+          <button class="icon-btn" id="moreBtn" aria-label="More" title="More"><svg><use href="#i-more"/></svg></button>
+        </div>
+      </header>
+
+      <div class="findbar" id="findbar" hidden>
+        <input id="findInput" type="text" placeholder="Find" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+        <input id="replaceInput" type="text" placeholder="Replace with" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+        <span id="findCount" class="find-count"></span>
+        <button class="text-btn" id="findPrev" aria-label="Previous match">‹</button>
+        <button class="text-btn" id="findNext" aria-label="Next match">›</button>
+        <button class="text-btn" id="replaceOne">Replace</button>
+        <button class="text-btn" id="replaceAll">All</button>
+        <button class="icon-btn small" id="findClose" aria-label="Close find"><svg><use href="#i-close"/></svg></button>
+      </div>
+
+      <div class="panes" id="panes">
+        <section class="editor-pane" id="editorPane">
+          <div class="editor-wrap" id="editorWrap">
+            <div class="hl" id="hl" aria-hidden="true"><div class="hl-inner" id="hlInner"></div></div>
+            <textarea id="editor" spellcheck="true" autocapitalize="sentences" autocomplete="off" aria-label="Script text" placeholder="Start with a scene heading, like INT. KITCHEN - NIGHT"></textarea>
+          </div>
+          <div class="element-tag" id="elementTag" aria-live="polite"></div>
+        </section>
+        <section class="preview-pane" id="previewPane" aria-label="Formatted pages">
+          <div class="pages" id="pages"></div>
+        </section>
+      </div>
+
+      <div class="kbbar" id="kbbar" hidden>
+        <span class="kb-tag" id="kbTag"></span>
+        <div class="kb-keys" id="kbKeys">
+          <button data-key="tab" title="Change element">⇥</button>
+          <button data-key="INT. ">INT.</button>
+          <button data-key="EXT. ">EXT.</button>
+          <button data-key="(">(</button>
+          <button data-key=")">)</button>
+          <button data-key="@">@</button>
+          <button data-key=">">&gt;</button>
+          <button data-key=" - ">–</button>
+        </div>
+        <button class="kb-hide" data-key="hide" aria-label="Hide keyboard"><svg><use href="#i-kbd"/></svg></button>
+      </div>
+    </main>
+  </div>
+
+  <div class="suggest" id="suggest" role="listbox" hidden></div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <div id="layers"></div>
+  <input type="file" id="fileInput" hidden>
+</body>
+</html>
