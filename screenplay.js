@@ -71,6 +71,15 @@ export function isCueText(t) {
   return name === name.toUpperCase();
 }
 
+// An all-caps line that ends like a sentence ("BANG!", "SHE SCREAMS.") is action
+// when it's still being typed, not a character name. Abbreviations like DR. are fine.
+export function readsLikeSentence(t) {
+  const s = t.replace(/^@/, '').replace(/\^\s*$/, '').replace(/(\s*\(.*?\))+\s*$/, '').trim();
+  if (/[!?,;:]$/.test(s)) return true;
+  if (/\.$/.test(s)) return !/(^|\s)(MR|MRS|MS|DR|ST|JR|SR|PROF|REV|SGT|LT|CAPT|COL|GEN|CPL|PVT|NO|MT|FT)\.$/i.test(s);
+  return false;
+}
+
 // "JOHN (V.O.) (CONT'D)" -> "JOHN"
 export function speakerName(cue) {
   return cue.replace(/^@/, '').replace(/\^\s*$/, '').replace(/\(.*?\)/g, '').trim().toUpperCase();
@@ -239,8 +248,11 @@ export function parse(source, opts = {}) {
   const locations = new Map();
   const scenes = [];
   const blankAt = (i) => i < 0 || i >= body.length || isBlank(body[i].text);
+  // The empty line under the cursor counts as dialogue-to-come, so a name is recognised the
+  // moment you press Return after it, unless the line reads like a sentence ("BANG!").
   const nextHasText = (i) =>
-    i + 1 < body.length && (!isBlank(body[i + 1].text) || isSpacer(body[i + 1].text) || body[i + 1].src === caretLine);
+    i + 1 < body.length && (!isBlank(body[i + 1].text) || isSpacer(body[i + 1].text) ||
+      (body[i + 1].src === caretLine && !readsLikeSentence(body[i].text.trim())));
   const setType = (i, t) => { lineTypes[body[i].src] = t; };
 
   let i = 0;
@@ -779,8 +791,8 @@ export function layoutTitlePage(fields) {
 // ---------------------------------------------------------------------------
 // One call for everything the app needs.
 // ---------------------------------------------------------------------------
-export function typeset(source, opts = {}) {
-  const parsed = parse(source, opts);
+export function typeset(source, opts = {}, parsedAlready = null) {
+  const parsed = parsedAlready || parse(source, opts);
   const blocks = layout(parsed, opts);
   const pages = paginate(blocks);
   const titlePage = layoutTitlePage(parsed.titlePage);

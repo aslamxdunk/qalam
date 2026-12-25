@@ -1,12 +1,12 @@
 // app.js — Qalam's interface: script list, editor, pages, export, versions, sync.
 
-import { typeset, parse, parseInline, isCueText, isSceneHeadingText, TIMES_OF_DAY, lineTop, stripInline, PAGE } from './screenplay.js';
+import { typeset, parse, parseInline, isCueText, isSceneHeadingText, readsLikeSentence, TIMES_OF_DAY, lineTop, stripInline, PAGE } from './screenplay.js';
 import * as db from './db.js';
 import { buildPDF, warmUp } from './pdf.js';
 import { toFDX, fromFDX } from './fdx.js';
 import * as sync from './sync.js';
 
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.0.2';
 const $ = (s, r = document) => r.querySelector(s);
 const app = $('#app');
 const editor = $('#editor');
@@ -18,6 +18,14 @@ const suggestEl = $('#suggest');
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isTouch = navigator.maxTouchPoints > 0 && matchMedia('(any-pointer: coarse)').matches;
 const isMac = /Mac/.test(navigator.platform) && !isIOS;
+
+// Inline predictive text (the grey suggestion Safari shows after the cursor) takes up room
+// inside the editor but isn't part of the script, so the coloured text and the cursor drift
+// a line apart. Turn it off; where that setting doesn't exist (iPadOS 17), turning off
+// autocorrect in the editor stops the inline suggestions instead.
+editor.setAttribute('writingsuggestions', 'false');
+if ('writingSuggestions' in editor) editor.writingSuggestions = 'false';
+else if (isIOS) editor.setAttribute('autocorrect', 'off');
 
 // ---------------------------------------------------------------------------
 // State
@@ -257,7 +265,7 @@ async function openScript(id, { focus = !isTouch } = {}) {
   const mem = viewMemory.get(id);
   if (mem) setSelection(Math.min(mem.start, s.text.length), Math.min(mem.end, s.text.length), { force: focus });
   else setSelection(0, 0, { force: focus });
-  ovLines = [];
+  resetOverlay();
   refresh({ now: true });
   editor.scrollTop = mem ? mem.scrollTop : 0;
   syncOverlayScroll();
@@ -341,7 +349,7 @@ async function reloadFromDB() {
         editor.value = fresh.text;
         setSelection(Math.min(a, fresh.text.length), Math.min(b, fresh.text.length));
         editor.scrollTop = scrollTop;
-        ovLines = [];
+        resetOverlay();
         refresh({ now: true });
       }
     }
@@ -368,7 +376,7 @@ if (channel) {
         editor.value = fresh.text;
         setSelection(Math.min(a, fresh.text.length));
         editor.scrollTop = scrollTop;
-        ovLines = [];
+        resetOverlay();
         refresh({ now: true });
       } else if (!state.current || state.current.id !== fresh.id) {
         state.scripts.set(fresh.id, fresh);
@@ -589,14 +597,19 @@ function allLines() {
   if (linesCache.value !== editor.value) linesCache = { value: editor.value, lines: editor.value.split('\n') };
   return linesCache.lines;
 }
+// Line under a text position. Cached, because several handlers ask on every keystroke.
+let infoCache = { value: null, pos: -1, info: null };
 function lineInfo(pos = editor.selectionStart) {
   const v = editor.value;
+  if (infoCache.value === v && infoCache.pos === pos) return infoCache.info;
   const start = v.lastIndexOf('\n', pos - 1) + 1;
   let end = v.indexOf('\n', pos);
   if (end < 0) end = v.length;
   let idx = 0;
   for (let i = v.indexOf('\n'); i !== -1 && i < start; i = v.indexOf('\n', i + 1)) idx++;
-  return { start, end, idx, text: v.slice(start, end) };
+  const info = { start, end, idx, text: v.slice(start, end) };
+  infoCache = { value: v, pos, info };
+  return info;
 }
 const isBlankLine = (idx) => idx < 0 || (allLines()[idx] || '').trim() === '';
 const prevBlank = (idx) => idx === 0 || isBlankLine(idx - 1);
@@ -612,7 +625,6 @@ const LABEL = {
   boneyard: 'Hidden text', title: 'Title Page', page_break: 'Page Break', lyric: 'Lyric',
 };
 
-let ovLines = [];
 function decorateLine(text) {
   const f = state.find;
   if (f && f.q) {
@@ -631,25 +643,80 @@ function decorateLine(text) {
   if (html.includes('/*')) html = html.replace(/\/\*.*?(\*\/|$)/g, '<span class="h-bone">$&</span>');
   return html;
 }
-function renderOverlay() {
+
+// ---- Colour layer ----------------------------------------------------------------------
+// The editor's own text is transparent; this layer draws the same text in colour.
+// It is one block per line: lines wrap exactly like the editor's, and a keystroke
+// only redraws the lines that changed.
+const ov = { text: [], cls: [], findQ: '' };
+function lineClass(type, i, text) {
+  if (state.cueModeLine === i) return text === '' ? 'h-char cue-empty' : 'h-char';
+  return CLS[type] || '';
+}
+function resetOverlay() {
+  ov.text = [];
+  ov.cls = [];
+  hlInner.textContent = '';
+}
+function renderOverlay(types) {
   const lines = allLines();
-  const types = state.parsed ? state.parsed.lineTypes : [];
-  const html = new Array(lines.length);
-  for (let i = 0; i < lines.length; i++) {
-    const cls = state.cueModeLine === i ? 'h-char' : CLS[types[i]] || '';
-    html[i] = `<span${cls ? ` class="${cls}"` : ''}>${decorateLine(lines[i])}</span>`;
+  const findQ = state.find ? state.find.q : '';
+  if (findQ !== ov.findQ) {
+    resetOverlay();
+    ov.findQ = findQ;
   }
-  if (html.length !== ovLines.length) {
-    hlInner.innerHTML = html.join('\n') + '\n ';
-  } else {
-    const kids = hlInner.children;
-    for (let i = 0; i < html.length; i++) if (html[i] !== ovLines[i]) kids[i].outerHTML = html[i];
+  const n = lines.length;
+  const m = ov.text.length;
+  const clsAt = (i) => lineClass(types[i], i, lines[i]);
+  let p = 0;
+  while (p < n && p < m && ov.text[p] === lines[p] && ov.cls[p] === clsAt(p)) p++;
+  let q = 0;
+  while (q < n - p && q < m - p && ov.text[m - 1 - q] === lines[n - 1 - q] && ov.cls[m - 1 - q] === clsAt(n - 1 - q)) q++;
+  if (p === n && p === m) {
+    markCurrentFind();
+    return;
   }
-  ovLines = html;
+  const kids = hlInner.children;
+  for (let i = m - q - 1; i >= p; i--) kids[i].remove();
+  const midCls = [];
+  let html = '';
+  for (let i = p; i < n - q; i++) {
+    const c = clsAt(i);
+    midCls.push(c);
+    html += `<div${c ? ` class="${c}"` : ''}>${decorateLine(lines[i])}</div>`;
+  }
+  if (html) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    hlInner.insertBefore(tpl.content, kids[p] || null);
+  }
+  ov.cls = [...ov.cls.slice(0, p), ...midCls, ...ov.cls.slice(m - q)];
+  ov.text = lines.slice();
   markCurrentFind();
 }
+let appliedScroll = -1;
 function syncOverlayScroll() {
-  hlInner.style.transform = `translateY(${-editor.scrollTop}px)`;
+  const st = editor.scrollTop;
+  if (st !== appliedScroll) {
+    appliedScroll = st;
+    hlInner.style.transform = `translateY(${-st}px)`;
+  }
+}
+// Safety net: for a moment after you type or scroll, keep the layer's scroll in step
+// every frame (some browsers report the editor's own scrolling a frame late). It stops
+// on its own so an idle editor doesn't use battery.
+let scrollWatchUntil = 0;
+let scrollWatching = false;
+function watchScroll() {
+  scrollWatchUntil = performance.now() + 700;
+  if (scrollWatching) return;
+  scrollWatching = true;
+  const tick = () => {
+    syncOverlayScroll();
+    if (performance.now() < scrollWatchUntil) requestAnimationFrame(tick);
+    else scrollWatching = false;
+  };
+  requestAnimationFrame(tick);
 }
 function syncOverlayWidth() {
   // Use the editor's exact (fractional) width minus any scrollbar. clientWidth alone is
@@ -658,34 +725,100 @@ function syncOverlayWidth() {
   hlInner.style.width = `${Math.max(0, editor.getBoundingClientRect().width - scrollbar)}px`;
 }
 
+// Line types for the current text. Right after an edit (before the parser runs again)
+// lines that didn't change keep their type, so colours never flicker while you type.
+let typesCache = { lines: null, parsed: null, out: null };
+function currentTypes() {
+  const lines = allLines();
+  if (!state.parsed) return [];
+  if (state.parsedLines === lines) return state.parsed.lineTypes;
+  if (typesCache.lines === lines && typesCache.parsed === state.parsed) return typesCache.out;
+  const old = state.parsedLines || [];
+  const oldTypes = state.parsed.lineTypes;
+  const m = old.length;
+  const n = lines.length;
+  let p = 0;
+  while (p < m && p < n && old[p] === lines[p]) p++;
+  let q = 0;
+  while (q < m - p && q < n - p && old[m - 1 - q] === lines[n - 1 - q]) q++;
+  const out = new Array(n);
+  for (let i = 0; i < p; i++) out[i] = oldTypes[i];
+  for (let i = 0; i < q; i++) out[n - 1 - i] = oldTypes[m - 1 - i];
+  for (let i = p; i < n - q; i++) out[i] = i < m - q ? oldTypes[i] : i > 0 ? out[i - 1] : 'blank';
+  typesCache = { lines, parsed: state.parsed, out };
+  return out;
+}
+
 function elementLabel() {
   if (!state.parsed) return '';
   const { idx, text } = lineInfo();
   if (state.cueModeLine === idx) return 'Character';
-  const types = state.parsed.lineTypes;
+  const types = currentTypes();
   const t = types[idx];
   if (t && t !== 'blank') return LABEL[t] || '';
   if (text.trim() === '' && idx > 0 && !isBlankLine(idx - 1) && ['character', 'paren', 'dialogue'].includes(types[idx - 1])) return 'Dialogue';
   return prevBlank(idx) ? 'Action' : '';
 }
+let lastLabel = null;
 function updateElementTag() {
   const label = elementLabel();
-  $('#elementTag').textContent = document.activeElement === editor ? label : '';
+  const shown = document.activeElement === editor ? label : '';
+  if (shown === lastLabel) return;
+  lastLabel = shown;
+  $('#elementTag').textContent = shown;
   $('#kbTag').textContent = label;
 }
 
-// Parse for colours and suggestions (fast, on every keystroke).
+// Parse for colours, labels and suggestions.
 function reparse() {
   const info = lineInfo();
   state.caretLine = info.idx;
   if (state.cueModeLine !== info.idx) state.cueModeLine = -1;
   state.parsed = parse(editor.value, { caretLine: info.idx });
+  state.parsedLines = allLines();
+  state.parsedCaret = info.idx;
 }
 
-// Full typesetting (pages, stats) is debounced.
-const scheduleTypeset = debounce(() => runTypeset(), 250);
+// After typing: draw the new text at once, then re-read the script just after the
+// next frame (so the parser never delays a keystroke). Very long scripts re-read
+// less often while you type.
+let analysisQueued = false;
+let lastParseMs = 0;
+function scheduleAnalysis() {
+  if (analysisQueued) return;
+  analysisQueued = true;
+  const delay = lastParseMs > 12 ? 160 : 0;
+  requestAnimationFrame(() => setTimeout(runAnalysis, delay));
+}
+function runAnalysis() {
+  if (!analysisQueued && state.parsedLines === allLines() && state.parsedCaret === lineInfo().idx) return;
+  analysisQueued = false;
+  const t0 = performance.now();
+  reparse();
+  lastParseMs = performance.now() - t0;
+  renderOverlay(state.parsed.lineTypes);
+  updateElementTag();
+  scheduleTypeset();
+}
+// Before acting on a key (Return, Tab) make sure the line types are current.
+function flushAnalysis() {
+  if (analysisQueued || state.parsedLines !== allLines() || state.parsedCaret !== lineInfo().idx) {
+    analysisQueued = true;
+    runAnalysis();
+  }
+}
+
+// Pages and page count: recomputed when you pause.
+let typesetTimer = 0;
+function scheduleTypeset() {
+  clearTimeout(typesetTimer);
+  const empty = !state.ts || !state.ts.stats.pages; // a new script shows its page count at once
+  typesetTimer = setTimeout(runTypeset, empty ? 30 : state.preview ? 300 : 500);
+}
 function runTypeset() {
-  state.ts = typeset(editor.value, layoutOptions(true));
+  clearTimeout(typesetTimer);
+  const fresh = state.parsed && state.parsedLines === allLines() && state.parsedCaret === state.caretLine;
+  state.ts = typeset(editor.value, layoutOptions(true), fresh ? state.parsed : null);
   updateStats();
   if (state.preview) {
     renderPages();
@@ -693,16 +826,13 @@ function runTypeset() {
   }
 }
 function refresh({ now = false } = {}) {
+  analysisQueued = false;
   reparse();
-  renderOverlay();
-  syncOverlayScroll(); // typing can scroll the editor before its scroll event arrives
+  renderOverlay(state.parsed.lineTypes);
+  syncOverlayScroll();
   updateElementTag();
-  if (now) {
-    scheduleTypeset.cancel();
-    runTypeset();
-  } else {
-    scheduleTypeset();
-  }
+  if (now) runTypeset();
+  else scheduleTypeset();
 }
 
 function updateStats() {
@@ -759,7 +889,9 @@ function isInTitlePage(idx) {
 }
 
 editor.addEventListener('beforeinput', (e) => {
-  if (e.isComposing || e.inputType !== 'insertText' || !e.data) return;
+  // Only intercept when the browser lets us cancel the keystroke; otherwise the
+  // letter is capitalised right after it lands (fixCapsAfterInput).
+  if (e.isComposing || !e.cancelable || e.inputType !== 'insertText' || !e.data) return;
   const up = e.data.toUpperCase();
   if (up === e.data) return;
   const info = lineInfo();
@@ -783,7 +915,8 @@ function fixCapsAfterInput() {
 let inFix = false;
 editor.addEventListener('input', (e) => {
   if (!state.current) return;
-  if (!inFix && !e.isComposing) {
+  if (inFix) return; // the outer handler below finishes the work
+  if (!e.isComposing) {
     inFix = true;
     try {
       fixCapsAfterInput();
@@ -792,7 +925,10 @@ editor.addEventListener('input', (e) => {
     }
   }
   markDirty();
-  refresh();
+  renderOverlay(currentTypes()); // the new letter appears at once
+  syncOverlayScroll();
+  watchScroll();
+  scheduleAnalysis(); // colours and labels catch up right after
   if (state.find) updateFindMatches(false);
   updateSuggestions();
   if (!state.current.name) scheduleTitleUpdate();
@@ -807,12 +943,12 @@ function onCaretMove() {
   if (document.activeElement !== editor) return;
   const info = lineInfo();
   if (info.idx !== lastCaretLine) {
-    if (state.cueModeLine !== -1 && state.cueModeLine !== info.idx) state.cueModeLine = -1;
     lastCaretLine = info.idx;
-    refresh();
-  } else {
-    updateElementTag();
+    if (state.cueModeLine !== -1 && state.cueModeLine !== info.idx) state.cueModeLine = -1;
+    // Which line the cursor is on changes how a just-typed name reads; re-read soon.
+    scheduleAnalysis();
   }
+  updateElementTag();
   updateSuggestions();
 }
 document.addEventListener('selectionchange', () => {
@@ -820,11 +956,13 @@ document.addEventListener('selectionchange', () => {
 });
 editor.addEventListener('scroll', () => {
   syncOverlayScroll();
+  watchScroll();
   if (!suggestEl.hidden) positionSuggestions();
 });
 
 function handleEnter(e) {
   if (e.shiftKey || e.altKey || e.metaKey || e.ctrlKey) return false;
+  flushAnalysis();
   if (state.sugs.length && state.sugExplicit) {
     acceptSuggestion(state.sugs[state.sugIdx]);
     return true;
@@ -886,10 +1024,11 @@ function handleEnter(e) {
 // Lines that start with Fountain markers are never character names.
 const SPECIAL_START = /^[!>.#=~[/]/;
 function couldBeCue(t) {
-  return !SPECIAL_START.test(t) && !/TO:$/.test(t) && !/<$/.test(t) && isCueText(t);
+  return !SPECIAL_START.test(t) && !/TO:$/.test(t) && !/<$/.test(t) && isCueText(t) && !readsLikeSentence(t);
 }
 
 function handleTab(shift = false) {
+  flushAnalysis();
   if (!shift && state.sugs.length) {
     acceptSuggestion(state.sugs[state.sugIdx]);
     return;
@@ -998,6 +1137,7 @@ editor.addEventListener('keydown', (e) => {
 
 editor.addEventListener('focus', () => {
   updateElementTag();
+  watchScroll();
   if (isTouch) {
     app.classList.add('has-kbbar');
     $('#kbbar').hidden = false;
@@ -1203,10 +1343,15 @@ function renderPages() {
   while (pagesEl.children.length > items.length) pagesEl.lastElementChild.remove();
   updateZoom();
 }
+let shownZoom = '';
 function updateZoom() {
+  if (!state.preview) return;
   const w = previewPane.clientWidth - 32;
-  const z = Math.max(0.3, Math.min(1, w / 816));
-  pagesEl.style.setProperty('--zoom', z.toFixed(4));
+  const z = Math.max(0.3, Math.min(1, w / 816)).toFixed(4);
+  if (z !== shownZoom) {
+    shownZoom = z;
+    pagesEl.style.setProperty('--zoom', z);
+  }
 }
 function revealInPreview(lineIdx) {
   if (!state.preview || !state.ts) return;
@@ -1387,8 +1532,7 @@ function closeFind() {
   if (!state.find) return;
   state.find = null;
   $('#findbar').hidden = true;
-  ovLines = [];
-  renderOverlay();
+  renderOverlay(currentTypes()); // the layer redraws itself without highlights
 }
 function updateFindMatches(jump) {
   const f = state.find;
@@ -1406,8 +1550,7 @@ function updateFindMatches(jump) {
   }
   f.cur = Math.min(f.cur, Math.max(0, f.matches.length - 1));
   $('#findCount').textContent = f.q ? (f.matches.length ? `${f.cur + 1} of ${f.matches.length}` : 'None') : '';
-  ovLines = [];
-  renderOverlay();
+  renderOverlay(currentTypes()); // redraws everything only when the search text changed
   if (jump) revealMatch();
 }
 function markCurrentFind() {
@@ -2200,18 +2343,30 @@ for (const b of document.querySelectorAll('#kbbar button[data-key]')) {
 function setupViewport() {
   const vv = window.visualViewport;
   const root = document.documentElement.style;
+  let shownH = -1;
+  let shownTop = -1;
+  // Only touch the layout when the visible area really changed: Safari fires these
+  // events often while you type, and restyling the page each time causes lag.
+  const place = () => {
+    if (!vv) return false;
+    const h = Math.round(vv.height);
+    const top = Math.max(0, Math.round(vv.offsetTop));
+    let changed = false;
+    if (h !== shownH) { root.setProperty('--vvh', `${h}px`); shownH = h; changed = true; }
+    if (top !== shownTop) { root.setProperty('--vvtop', `${top}px`); shownTop = top; changed = true; }
+    return changed;
+  };
   const update = () => {
-    if (vv) {
-      root.setProperty('--vvh', `${Math.round(vv.height)}px`);
-      root.setProperty('--vvtop', `${Math.round(vv.offsetTop)}px`);
-    }
+    place();
     syncOverlayWidth();
     updateZoom();
     if (!suggestEl.hidden) positionSuggestions();
   };
   if (vv) {
     vv.addEventListener('resize', update);
-    vv.addEventListener('scroll', update);
+    vv.addEventListener('scroll', () => {
+      if (place() && !suggestEl.hidden) positionSuggestions();
+    });
   }
   window.addEventListener('resize', update);
   new ResizeObserver(() => {

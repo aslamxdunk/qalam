@@ -213,6 +213,11 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 
 .hl { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .hl-inner { position: relative; color: var(--text); will-change: transform; }
+/* One block per line, so lines wrap exactly like the editor's text. */
+.hl-inner > div { min-height: var(--lh); unicode-bidi: plaintext; }
+/* After Tab on an empty line: a faint hint that you're typing a character name. */
+.hl-inner > .cue-empty::after { content: "Character name"; color: var(--faint); font-weight: 400; }
+.app[data-colors="off"] .hl-inner > .cue-empty::after { color: var(--faint) !important; }
 .app[data-colors="off"] .hl-inner { color: transparent; }
 .app[data-colors="off"] .hl-inner * { color: transparent !important; text-decoration: none !important; }
 .app[data-colors="off"] .hl-inner .h-note { background: none; }
@@ -284,12 +289,15 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 
 /* ---------------------------------------------------------------- toast */
 .toast {
-  position: fixed; z-index: 60; left: 50%; top: calc(var(--vvtop, 0px) + env(safe-area-inset-top) + 62px);
+  position: fixed; z-index: 60; left: 50%;
+  /* bottom of the visible area: above the iPad keyboard, never over the line you're writing */
+  top: calc(var(--vvtop, 0px) + var(--vvh, 100vh) - 64px - env(safe-area-inset-bottom));
   transform: translateX(-50%); max-width: min(92vw, 520px);
   display: flex; align-items: center; gap: 12px;
   background: rgba(32, 32, 34, 0.94); color: #fff; border-radius: 22px; padding: 10px 16px;
   font-size: 14px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
 }
+.app.has-kbbar ~ .toast { top: calc(var(--vvtop, 0px) + var(--vvh, 100vh) - 116px); }
 .toast.error { background: #a8231c; }
 .toast button { color: #7fe3ec; font-weight: 600; white-space: nowrap; }
 
