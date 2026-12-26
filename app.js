@@ -6,10 +6,10 @@ import { buildPDF, warmUp } from './pdf.js';
 import { toFDX, fromFDX } from './fdx.js';
 import * as sync from './sync.js';
 
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.0.4';
 const $ = (s, r = document) => r.querySelector(s);
 const app = $('#app');
-const editor = $('#editor');
+let editor = $('#editor'); // replaced by a fresh one when different text is loaded (see setEditorText)
 const hlInner = $('#hlInner');
 const pagesEl = $('#pages');
 const previewPane = $('#previewPane');
@@ -81,6 +81,45 @@ function setSelection(a, b = a, { force = false } = {}) {
 }
 const lastVersionText = new Map();
 
+// Safari keeps one undo history for the whole window. If the editor's text is swapped
+// (another script, or a newer copy from sync) in the same text box, Undo/Redo replays the
+// old edits into the new text and garbles it. So different text always gets a fresh text
+// box, with the same listeners; the old history then only ever touches the old box.
+const editorListeners = [];
+function onEditor(type, fn, opts) {
+  const handler = (e) => {
+    if (e.currentTarget === editor) fn(e); // events from an old text box are ignored
+  };
+  editorListeners.push([type, handler, opts]);
+  editor.addEventListener(type, handler, opts);
+}
+// Undo and Redo only ever change the text box you're in. Safari keeps one history for the
+// whole window, so undoing past the start of your typing would otherwise reach into an old
+// script's text box, the search field or a closed dialog: it would change text you can't
+// see and pull the cursor out of the editor.
+function refuseHistoryElsewhere(e) {
+  if (e.inputType && e.inputType.startsWith('history') && e.target !== document.activeElement && e.cancelable) e.preventDefault();
+}
+document.addEventListener('beforeinput', refuseHistoryElsewhere, true); // fields on the page
+// (Fields no longer on the page get the same listener on themselves: see setEditorText and h().)
+let editorRO = null;
+function setEditorText(text) {
+  const old = editor;
+  const hadFocus = document.activeElement === old;
+  const el = old.cloneNode(false);
+  el.value = text;
+  for (const [type, fn, opts] of editorListeners) el.addEventListener(type, fn, opts);
+  old.addEventListener('beforeinput', refuseHistoryElsewhere);
+  old.replaceWith(el);
+  editor = el;
+  if (editorRO) {
+    editorRO.unobserve(old);
+    editorRO.observe(el);
+  }
+  if (hadFocus) el.focus({ preventScroll: true });
+  if (hadFocus && document.activeElement !== el) editorLeft(); // the keyboard went away
+}
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -97,6 +136,7 @@ const debounce = (fn, ms) => {
 
 function h(tag, props = {}, ...kids) {
   const e = document.createElement(tag);
+  if (tag === 'input' || tag === 'textarea') e.addEventListener('beforeinput', (ev) => refuseHistoryElsewhere(ev));
   for (const [k, v] of Object.entries(props || {})) {
     if (v == null || v === false) continue;
     if (k === 'class') e.className = v;
@@ -237,14 +277,18 @@ async function loadData() {
   }
 }
 
-async function createScript(text = '', { name = null, folderId = null, open = true, sample = false } = {}) {
+async function createScript(text = '', { name = null, folderId = null, open = true, sample = false, focus } = {}) {
   const now = Date.now();
   const s = { id: db.uid(), name, text, folderId, createdAt: now, updatedAt: now, deletedAt: null };
   if (sample) s.sample = true;
-  await db.put('scripts', s);
   state.scripts.set(s.id, s);
-  if (open) await openScript(s.id);
+  // Open it before waiting for storage: on iPad the keyboard only comes up if the editor
+  // is focused during the tap itself.
+  const opening = open ? openScript(s.id, focus === undefined ? {} : { focus }) : null;
+  await db.put('scripts', s);
+  await opening;
   renderList();
+  if (text) scheduleAutoSync(); // imported or duplicated scripts go to your other device too
   return s;
 }
 
@@ -261,15 +305,18 @@ async function openScript(id, { focus = !isTouch } = {}) {
     if (focus) editor.focus({ preventScroll: true });
     return;
   }
-  if (state.current && state.current.id !== id) {
+  // Switch straight away (saving the previous script carries on in the background), so
+  // focusing the editor still counts as part of your tap on iPad.
+  const prev = state.current;
+  let saving = null;
+  if (prev) {
     rememberView();
-    await saveNow();
-    maybeAutoVersion(state.current);
+    saving = saveNow(); // takes the previous script's text right now
   }
   state.current = s;
   state.cueModeLine = -1;
   closeFind();
-  editor.value = s.text;
+  setEditorText(s.text);
   const mem = viewMemory.get(id);
   if (mem) setSelection(Math.min(mem.start, s.text.length), Math.min(mem.end, s.text.length), { force: focus });
   else setSelection(0, 0, { force: focus });
@@ -282,6 +329,10 @@ async function openScript(id, { focus = !isTouch } = {}) {
   db.setMeta('currentId', id);
   if (window.innerWidth < 900) setSidebar(false);
   if (focus) editor.focus({ preventScroll: true });
+  if (saving) {
+    await saving;
+    maybeAutoVersion(prev);
+  }
 }
 function rememberView() {
   if (!state.current) return;
@@ -354,7 +405,7 @@ async function reloadFromDB() {
       state.current = fresh;
       if (fresh.text !== editor.value) {
         const { selectionStart: a, selectionEnd: b, scrollTop } = editor;
-        editor.value = fresh.text;
+        setEditorText(fresh.text);
         setSelection(Math.min(a, fresh.text.length), Math.min(b, fresh.text.length));
         editor.scrollTop = scrollTop;
         resetOverlay();
@@ -381,7 +432,7 @@ if (channel) {
         state.scripts.set(fresh.id, fresh);
         state.current = fresh;
         const { selectionStart: a, scrollTop } = editor;
-        editor.value = fresh.text;
+        setEditorText(fresh.text);
         setSelection(Math.min(a, fresh.text.length));
         editor.scrollTop = scrollTop;
         resetOverlay();
@@ -796,7 +847,14 @@ function scheduleAnalysis() {
   if (analysisQueued) return;
   analysisQueued = true;
   const delay = lastParseMs > 12 ? 160 : 0;
-  requestAnimationFrame(() => setTimeout(runAnalysis, delay));
+  let started = false;
+  const go = () => {
+    if (started) return;
+    started = true;
+    setTimeout(runAnalysis, delay);
+  };
+  requestAnimationFrame(go);
+  setTimeout(go, 100); // frames don't run while the page is hidden; never leave the colours stale
 }
 function runAnalysis() {
   if (!analysisQueued && state.parsedLines === allLines() && state.parsedCaret === lineInfo().idx) return;
@@ -897,42 +955,53 @@ function isInTitlePage(idx) {
   return state.parsed && state.parsed.lineTypes[idx] === 'title';
 }
 
-editor.addEventListener('beforeinput', (e) => {
+onEditor('beforeinput', (e) => {
   // Only intercept when the browser lets us cancel the keystroke; otherwise the
-  // letter is capitalised right after it lands (fixCapsAfterInput).
-  if (e.isComposing || !e.cancelable || e.inputType !== 'insertText' || !e.data) return;
+  // letter is capitalised right after it lands (queueCapsFix).
+  // Several lines at once (dictation, a pasted block) are left as they are: capitalising
+  // them because the first line is a scene heading would turn the dialogue into capitals.
+  if (e.isComposing || !e.cancelable || e.inputType !== 'insertText' || !e.data || e.data.includes('\n')) return;
   const up = e.data.toUpperCase();
   if (up === e.data) return;
   const info = lineInfo();
-  const before = info.text.slice(0, editor.selectionStart - info.start) + e.data;
+  const caret = editor.selectionStart;
+  const typed = info.text.slice(0, caret - info.start);
+  const before = typed + e.data;
   if (upperContext(info.idx, info.text) || upperContext(info.idx, before)) {
     e.preventDefault();
-    insertText(up);
+    // Capitalise what's already on the line together with the new letter, as ONE edit
+    // (“int” + “.” → “INT.”). A second, separate edit made while Safari is still
+    // handling the keystroke corrupts its undo history: redo duplicated text.
+    if (typed !== typed.toUpperCase() && caret === editor.selectionEnd) insertText(before.toUpperCase(), info.start, caret);
+    else insertText(up);
   }
 });
 
-function fixCapsAfterInput() {
+// Fallback for text the browser inserts without letting Qalam intercept it (some
+// keyboards, autocorrect). Runs just after the keystroke, never during it (see above).
+function capsFixNeeded() {
+  if (editor.selectionStart !== editor.selectionEnd) return false;
   const info = lineInfo();
-  if (editor.selectionStart !== editor.selectionEnd) return;
-  if (!upperContext(info.idx, info.text)) return;
-  const caret = editor.selectionStart;
-  const before = info.text.slice(0, caret - info.start);
-  const up = before.toUpperCase();
-  if (up !== before) insertText(up, info.start, caret);
+  if (!upperContext(info.idx, info.text)) return false;
+  const before = info.text.slice(0, editor.selectionStart - info.start);
+  return before !== before.toUpperCase();
+}
+let capsFixQueued = false;
+function queueCapsFix() {
+  if (capsFixQueued) return;
+  capsFixQueued = true;
+  setTimeout(() => {
+    capsFixQueued = false;
+    if (!capsFixNeeded()) return;
+    const info = lineInfo();
+    const caret = editor.selectionStart;
+    insertText(info.text.slice(0, caret - info.start).toUpperCase(), info.start, caret);
+  }, 0);
 }
 
-let inFix = false;
-editor.addEventListener('input', (e) => {
+onEditor('input', (e) => {
   if (!state.current) return;
-  if (inFix) return; // the outer handler below finishes the work
-  if (!e.isComposing) {
-    inFix = true;
-    try {
-      fixCapsAfterInput();
-    } finally {
-      inFix = false;
-    }
-  }
+  if (!e.isComposing && capsFixNeeded()) queueCapsFix();
   markDirty();
   renderOverlay(currentTypes()); // the new letter appears at once
   syncOverlayScroll();
@@ -963,7 +1032,7 @@ function onCaretMove() {
 document.addEventListener('selectionchange', () => {
   if (document.activeElement === editor) onCaretMove();
 });
-editor.addEventListener('scroll', () => {
+onEditor('scroll', () => {
   syncOverlayScroll();
   watchScroll();
   if (state.sugs.length) positionSuggestions();
@@ -977,10 +1046,17 @@ function handleEnter(e) {
     return true;
   }
   if (!state.settings.smartEnter) return false;
-  const { selectionStart: s, selectionEnd: en } = editor;
+  let { selectionStart: s, selectionEnd: en } = editor;
   if (s !== en) return false;
-  const info = lineInfo(s);
-  if (s !== info.end) return false;
+  let info = lineInfo(s);
+  if (s !== info.end) {
+    // Typing inside “(…)” (after Tab added the brackets): Return steps past the “)”
+    // and starts the dialogue line, instead of splitting the parenthetical.
+    if (!(/^\s*\(/.test(info.text) && /^\)\s*$/.test(info.text.slice(s - info.start)))) return false;
+    s = info.end;
+    editor.setSelectionRange(s, s);
+    info = lineInfo(s);
+  }
   const t = info.text.trim();
   const idx = info.idx;
   if (!t) {
@@ -1109,7 +1185,7 @@ function wrapSelection(marker) {
   else editor.setSelectionRange(a + marker.length, b + marker.length);
 }
 
-editor.addEventListener('keydown', (e) => {
+onEditor('keydown', (e) => {
   if (e.isComposing) return;
   const mod = e.metaKey || e.ctrlKey;
   if (state.sugs.length) {
@@ -1149,7 +1225,7 @@ editor.addEventListener('keydown', (e) => {
   }
 });
 
-editor.addEventListener('focus', () => {
+onEditor('focus', () => {
   updateElementTag();
   watchScroll();
   if (isTouch) {
@@ -1157,16 +1233,14 @@ editor.addEventListener('focus', () => {
     $('#kbbar').hidden = false;
   }
 });
-editor.addEventListener('blur', () => {
-  setTimeout(() => {
-    if (document.activeElement !== editor) {
-      updateElementTag();
-      app.classList.remove('has-kbbar');
-      $('#kbbar').hidden = true;
-      hideSuggestions();
-    }
-  }, 150);
-});
+function editorLeft() {
+  if (document.activeElement === editor) return;
+  updateElementTag();
+  app.classList.remove('has-kbbar');
+  $('#kbbar').hidden = true;
+  hideSuggestions();
+}
+onEditor('blur', () => setTimeout(editorLeft, 150));
 
 // ---------------------------------------------------------------------------
 // Autocomplete: character names, locations, times of day
@@ -1635,10 +1709,7 @@ function setSidebar(open) {
 }
 $('#sidebarBtn').addEventListener('click', () => setSidebar(app.dataset.sidebar !== 'open'));
 $('#scrim').addEventListener('click', () => setSidebar(false));
-$('#newScriptBtn').addEventListener('click', async () => {
-  await createScript('');
-  editor.focus();
-});
+$('#newScriptBtn').addEventListener('click', () => createScript('', { focus: true }));
 $('#newFolderBtn').addEventListener('click', () => newFolder());
 $('#settingsBtn').addEventListener('click', () => openSettings());
 $('#search').addEventListener('input', (e) => {
@@ -1704,9 +1775,13 @@ function updateFindMatches(jump) {
     f.cur = Math.max(0, f.matches.findIndex((m) => m >= caret));
   }
   f.cur = Math.min(f.cur, Math.max(0, f.matches.length - 1));
-  $('#findCount').textContent = f.q ? (f.matches.length ? `${f.cur + 1} of ${f.matches.length}` : 'None') : '';
+  showFindCount();
   renderOverlay(currentTypes()); // redraws everything only when the search text changed
   if (jump) revealMatch();
+}
+function showFindCount() {
+  const f = state.find;
+  if (f) $('#findCount').textContent = f.q ? (f.matches.length ? `${f.cur + 1} of ${f.matches.length}` : 'None') : '';
 }
 function markCurrentFind() {
   const f = state.find;
@@ -1726,7 +1801,7 @@ function stepFind(d) {
   const f = state.find;
   if (!f || !f.matches.length) return;
   f.cur = (f.cur + d + f.matches.length) % f.matches.length;
-  $('#findCount').textContent = `${f.cur + 1} of ${f.matches.length}`;
+  showFindCount();
   revealMatch();
 }
 findInput.addEventListener('input', () => updateFindMatches(true));
@@ -1752,18 +1827,41 @@ $('#replaceOne').addEventListener('click', () => {
   const f = state.find;
   if (!f || !f.matches.length) return;
   const pos = f.matches[f.cur];
-  insertText(replaceInput.value, pos, pos + f.q.length);
+  const rep = replaceInput.value;
+  insertText(rep, pos, pos + f.q.length);
   updateFindMatches(false);
+  // Go on to the next match after this one. (The new text may contain the search text,
+  // e.g. Yusuf → Yusuf Khan; replacing the same spot again would give “Yusuf Khan Khan”.)
+  const next = f.matches.findIndex((m) => m >= pos + rep.length);
+  f.cur = next === -1 ? 0 : next;
+  showFindCount();
+  markCurrentFind();
   revealMatch();
 });
 $('#replaceAll').addEventListener('click', () => {
   const f = state.find;
   if (!f || !f.matches.length) return;
   const n = f.matches.length;
-  const q = f.q;
-  const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
-  const next = editor.value.replace(re, () => replaceInput.value);
-  insertText(next, 0, editor.value.length);
+  const rep = replaceInput.value;
+  const v = editor.value;
+  const { selectionStart: caret, scrollTop } = editor;
+  // One edit from the first match to the end of the last (so Undo reverses it in one step),
+  // keeping your place in the script instead of jumping to the end.
+  const first = f.matches[0];
+  const lastEnd = f.matches[n - 1] + f.q.length;
+  let out = '';
+  let k = first;
+  let shift = 0;
+  for (const m of f.matches) {
+    out += v.slice(k, m) + rep;
+    k = m + f.q.length;
+    if (k <= caret) shift += rep.length - f.q.length;
+  }
+  insertText(out, first, lastEnd);
+  const c = Math.max(0, Math.min(editor.value.length, caret + shift));
+  editor.setSelectionRange(c, c);
+  editor.scrollTop = scrollTop;
+  syncOverlayScroll();
   updateFindMatches(false);
   toast(`Replaced ${plural(n, 'match', 'matches')}.`);
 });
@@ -2055,13 +2153,40 @@ function openSyncSetup() {
 // Sync
 // ---------------------------------------------------------------------------
 let syncing = false;
+// Changes on this device that the other device hasn't got yet. They're sent 15 seconds
+// after you pause, at least once a minute while you keep writing, and as soon as you
+// leave Qalam (close the lid, switch apps), so the other device is up to date.
+let unsynced = false;
+let unsyncedSince = 0;
+let editsSeen = 0;
+let autoSyncTimer = 0;
+let lastAutoSyncError = 0;
 function updateSyncButton() {
   const on = !!(state.syncCfg && state.syncCfg.token);
   const b = $('#syncBtn');
   b.hidden = !on;
-  if (on) b.title = state.syncCfg.lastSyncAt ? `Sync now (last synced ${ago(state.syncCfg.lastSyncAt)})` : 'Sync now';
+  b.classList.toggle('pending', on && unsynced);
+  if (on) {
+    const last = state.syncCfg.lastSyncAt ? `last synced ${ago(state.syncCfg.lastSyncAt)}` : 'not synced yet';
+    b.title = unsynced ? `Sync now (new changes not sent yet; ${last})` : `Sync now (${last})`;
+    b.setAttribute('aria-label', b.title);
+  }
 }
-const scheduleAutoSync = debounce(() => runSync(), 90000);
+function armAutoSync() {
+  clearTimeout(autoSyncTimer);
+  const wait = Math.max(1000, Math.min(15000, unsyncedSince + 60000 - Date.now()));
+  autoSyncTimer = setTimeout(() => runSync(), wait);
+}
+function scheduleAutoSync() {
+  if (!state.syncCfg || !state.syncCfg.token) return;
+  editsSeen++;
+  if (!unsynced) {
+    unsynced = true;
+    unsyncedSince = Date.now();
+    updateSyncButton();
+  }
+  armAutoSync();
+}
 async function runSync({ manual = false } = {}) {
   const cfg = state.syncCfg;
   if (!cfg || !cfg.token) {
@@ -2071,22 +2196,31 @@ async function runSync({ manual = false } = {}) {
   if (syncing) return;
   if (!navigator.onLine && !manual) return;
   syncing = true;
+  clearTimeout(autoSyncTimer);
   $('#syncBtn').classList.add('spinning');
+  let failed = false;
   try {
     await saveNow();
+    const mark = editsSeen;
     const r = await sync.syncNow(cfg, { device: deviceName() });
     state.syncCfg = { ...cfg, lastSyncAt: r.at };
     await reloadFromDB();
+    if (editsSeen === mark) unsynced = false; // otherwise you typed during the sync; send that next
     let msg = 'Synced.';
     if (r.fromRemote) msg = `Synced. ${plural(r.fromRemote, 'script')} updated from your other device.`;
     if (r.conflicts) msg += ` ${plural(r.conflicts, 'script')} changed on both devices; the other copy is in Versions.`;
     if (manual || r.fromRemote || r.conflicts) toast(msg, { duration: r.conflicts ? 8000 : 3500 });
   } catch (e) {
-    if (manual || !e.offline) toast(e.message, { error: !e.offline, duration: 6000 });
+    failed = true;
+    // Automatic syncs report a problem at most every 10 minutes instead of after every pause.
+    const quiet = !manual && (e.offline || Date.now() - lastAutoSyncError < 600000);
+    if (!manual && !e.offline) lastAutoSyncError = Date.now();
+    if (!quiet) toast(e.message, { error: !e.offline, duration: 6000 });
   } finally {
     syncing = false;
     $('#syncBtn').classList.remove('spinning');
     updateSyncButton();
+    if (unsynced && !failed) armAutoSync();
   }
 }
 window.addEventListener('online', () => runSync());
@@ -2150,7 +2284,7 @@ function openExport() {
         busy(`The PDF could not be made: ${e.message}`);
       }
     }),
-    choice('FDX', 'Final Draft', 'Opens in Final Draft and most screenwriting apps.', () => {
+    choice('FDX', 'Final Draft', 'Opens in Final Draft and most screenwriting apps. Your [[notes]] stay in Qalam.', () => {
       deliverFile(new Blob([toFDX(s.text)], { type: 'application/xml' }), `${base}.fdx`, { sheetBody: body });
     }),
     choice('TXT', 'Fountain', 'Plain text that any screenwriting app can read.', () => {
@@ -2190,6 +2324,7 @@ async function importFiles(files) {
         await saveNow();
         const r = await db.importAll(data);
         await reloadFromDB();
+        scheduleAutoSync();
         toast(`Backup restored: ${r.added} added, ${r.updated} updated. Nothing was deleted.`, { duration: 6000 });
         continue;
       }
@@ -2528,10 +2663,11 @@ function setupViewport() {
     });
   }
   window.addEventListener('resize', update);
-  new ResizeObserver(() => {
+  editorRO = new ResizeObserver(() => {
     syncOverlayWidth();
     updateZoom();
-  }).observe(editor);
+  });
+  editorRO.observe(editor);
   update();
 }
 
@@ -2541,6 +2677,7 @@ function setupViewport() {
 document.addEventListener('keydown', (e) => {
   const mod = e.metaKey || e.ctrlKey;
   if (e.key === 'Escape') {
+    if (e.defaultPrevented) return; // already used, e.g. to hide a suggestion
     if (closeTopLayer()) return e.preventDefault();
     if (state.find) {
       closeFind();
@@ -2568,7 +2705,9 @@ document.addEventListener('keydown', (e) => {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
     rememberView();
-    saveNow();
+    saveNow().then(() => {
+      if (unsynced) runSync(); // leaving Qalam: send your latest changes now
+    });
     maybeAutoVersion(state.current);
   } else if (state.syncCfg && state.syncCfg.token && Date.now() - (state.syncCfg.lastSyncAt || 0) > 60000) {
     runSync();

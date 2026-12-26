@@ -98,6 +98,11 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .icon-btn:active { background: var(--press); }
 .icon-btn[aria-pressed="true"] { background: var(--accent-soft); }
 .icon-btn.spinning svg { animation: spin 1s linear infinite; }
+#syncBtn { position: relative; }
+#syncBtn.pending::after {
+  content: ""; position: absolute; top: 4px; right: 4px; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 0 2px var(--bg);
+}
 @keyframes spin { to { transform: rotate(360deg); } }
 .text-btn { color: var(--accent); padding: 8px 10px; border-radius: 8px; font-size: 15px; }
 .text-btn:hover { background: var(--hover); }
@@ -233,6 +238,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .h-pb { color: var(--faint); }
 .h-lyric { font-style: italic; }
 .h-note { background: var(--note-bg); border-radius: 3px; }
+.hl-inner > div.h-note .h-note { background: none; } /* a note on its own line: one highlight, not two */
 .h-bone { color: var(--faint); text-decoration: line-through; }
 .h-find { color: inherit; background: rgba(255, 214, 0, 0.45); border-radius: 2px; }
 .h-find.cur { background: rgba(255, 150, 0, 0.6); }
