@@ -740,7 +740,7 @@ export function layoutTitlePage(fields) {
   if (!fields || !fields.length) return null;
   const get = (...keys) => {
     const f = fields.find((x) => keys.includes(x.key));
-    return f ? f.values : null;
+    return f && f.values.length ? f.values : null; // an empty field (e.g. no title yet) takes no space
   };
   const lines = [];
   const centered = (values, y) => {

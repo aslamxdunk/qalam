@@ -6,7 +6,7 @@ import { buildPDF, warmUp } from './pdf.js';
 import { toFDX, fromFDX } from './fdx.js';
 import * as sync from './sync.js';
 
-const APP_VERSION = '1.0.4';
+const APP_VERSION = '1.0.5';
 const $ = (s, r = document) => r.querySelector(s);
 const app = $('#app');
 let editor = $('#editor'); // replaced by a fresh one when different text is loaded (see setEditorText)
@@ -192,13 +192,15 @@ const safeFileName = (s) => s.replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ')
 function scriptName(s) {
   if (s.name) return s.name;
   const head = s.text.slice(0, 3000);
-  const m = head.match(/^\s*title\s*:\s*(.*)$/im);
+  const m = head.match(/^[ \t]*title[ \t]*:[ \t]*(.*)$/im);
   if (m) {
     const lines = head.split('\n');
     let t = m[1].trim();
     if (!t) {
+      // A title written on the next line is indented; otherwise the next line is another field.
       const i = lines.findIndex((l) => /^\s*title\s*:/i.test(l));
-      t = (lines[i + 1] || '').trim();
+      const next = lines[i + 1] || '';
+      if (/^\s+\S/.test(next)) t = next.trim();
     }
     if (t) return stripInline(t);
   }
@@ -277,11 +279,12 @@ async function loadData() {
   }
 }
 
-async function createScript(text = '', { name = null, folderId = null, open = true, sample = false, focus } = {}) {
+async function createScript(text = '', { name = null, folderId = null, open = true, sample = false, focus, caret = null } = {}) {
   const now = Date.now();
   const s = { id: db.uid(), name, text, folderId, createdAt: now, updatedAt: now, deletedAt: null };
   if (sample) s.sample = true;
   state.scripts.set(s.id, s);
+  if (caret != null) viewMemory.set(s.id, { start: caret, end: caret, scrollTop: 0 });
   // Open it before waiting for storage: on iPad the keyboard only comes up if the editor
   // is focused during the tap itself.
   const opening = open ? openScript(s.id, focus === undefined ? {} : { focus }) : null;
@@ -290,6 +293,24 @@ async function createScript(text = '', { name = null, folderId = null, open = tr
   renderList();
   if (text) scheduleAutoSync(); // imported or duplicated scripts go to your other device too
   return s;
+}
+
+// A new script starts with a title page, like the sample: type the title, press Return, write.
+// Your name comes from the last title page you filled in.
+function defaultAuthor() {
+  const mine = [...state.scripts.values()].filter((x) => !x.sample && !x.deletedAt).sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const x of mine) {
+    const head = x.text.split('\n', 40).join('\n');
+    const f = parse(head).titlePage.find((t) => t.key === 'author' || t.key === 'authors');
+    const name = f && f.values.join(' ').trim();
+    if (name && !/^your name$/i.test(name)) return name;
+  }
+  return '';
+}
+const draftDate = () => new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+function newScript({ focus } = {}) {
+  const text = `Title: \nCredit: Written by\nAuthor: ${defaultAuthor()}\nDraft date: ${draftDate()}\n\n`;
+  return createScript(text, { focus, caret: 'Title: '.length });
 }
 
 function aliveScripts() {
@@ -574,7 +595,7 @@ async function deleteScript(s) {
   if (state.current && state.current.id === s.id) {
     const next = aliveScripts()[0];
     if (next) await openScript(next.id, { focus: false });
-    else await createScript('');
+    else await newScript();
   }
   toast('Moved to Recently Deleted.', { action: 'Undo', onAction: () => updateScript(s, { deletedAt: null }).then(() => openScript(s.id)) });
 }
@@ -1063,7 +1084,13 @@ function handleEnter(e) {
     state.cueModeLine = -1;
     return false;
   }
-  if (isInTitlePage(idx)) return false;
+  if (isInTitlePage(idx)) {
+    // Contact and notes can run over several lines; everywhere else Return means
+    // “done with the title page” (a blank line here would end it and break the fields below).
+    if (/^\s*(contact|contact info|notes)\s*:\s*$/i.test(info.text) || /^\s/.test(info.text)) return false;
+    goToScriptStart(idx);
+    return true;
+  }
   const types = state.parsed.lineTypes;
   const type = types[idx];
   const pb = prevBlank(idx);
@@ -1106,6 +1133,43 @@ function handleEnter(e) {
   return false;
 }
 
+// Title page: Tab goes to the next line of it, Shift-Tab to the one before; past the last
+// line (and on Return) the cursor goes to where the script itself starts.
+function caretToLine(i, atEnd) {
+  const lines = allLines();
+  let pos = 0;
+  for (let k = 0; k < i; k++) pos += lines[k].length + 1;
+  if (atEnd) pos += lines[i].length;
+  editor.setSelectionRange(pos, pos);
+}
+function moveInTitlePage(idx, dir) {
+  const types = state.parsed.lineTypes;
+  const j = idx + dir;
+  if (j >= 0 && types[j] === 'title') caretToLine(j, true);
+  else if (dir > 0) goToScriptStart(idx);
+}
+function goToScriptStart(idx) {
+  const types = state.parsed.lineTypes;
+  const lines = allLines();
+  let e = idx;
+  while (e < lines.length && types[e] === 'title') e++;
+  let b = e;
+  while (b < lines.length && lines[b].trim() === '') b++;
+  state.cueModeLine = -1;
+  if (b < lines.length) {
+    caretToLine(b, false); // the script's first line
+    return;
+  }
+  // Nothing written yet: a blank line after the title page, then the line to start on.
+  const blankLines = lines.length - e;
+  if (blankLines < 2) {
+    const v = editor.value;
+    insertText('\n'.repeat(2 - blankLines), v.length, v.length);
+  }
+  const v = editor.value;
+  editor.setSelectionRange(v.length, v.length);
+}
+
 // Lines that start with Fountain markers are never character names.
 const SPECIAL_START = /^[!>.#=~[/]/;
 function couldBeCue(t) {
@@ -1119,6 +1183,10 @@ function handleTab(shift = false) {
     return;
   }
   const info = lineInfo();
+  if (isInTitlePage(info.idx)) {
+    moveInTitlePage(info.idx, shift ? -1 : 1);
+    return;
+  }
   const { idx, text } = info;
   const t = text.trim();
   const types = state.parsed.lineTypes;
@@ -1177,6 +1245,69 @@ function handleTab(shift = false) {
   }
 }
 
+// Safari freezes when the Left arrow (or Option-Left) moves the cursor through a line
+// with Arabic or Urdu in it while lines choose their own direction (which the editor
+// needs so right-to-left lines read correctly). On those lines Qalam moves the cursor
+// itself, in reading order: Left goes back a letter (Option: a word), Right goes forward,
+// across lines too, so you can never get stuck.
+const graphemeSeg = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+const wordSeg = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: 'word' }) : null;
+const RTL_ANY = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+function stepBack(text, col, byWord) {
+  if (col <= 0) return -1; // into the previous line
+  if (byWord && wordSeg) {
+    let start = 0;
+    for (const sg of wordSeg.segment(text)) {
+      if (sg.index >= col) break;
+      if (sg.isWordLike) start = sg.index;
+    }
+    return start;
+  }
+  if (!graphemeSeg) return col - 1;
+  let last = 0;
+  for (const sg of graphemeSeg.segment(text)) {
+    if (sg.index >= col) break;
+    last = sg.index;
+  }
+  return last;
+}
+function stepForward(text, col, byWord) {
+  if (col >= text.length) return -1; // into the next line
+  if (byWord && wordSeg) {
+    for (const sg of wordSeg.segment(text)) {
+      const end = sg.index + sg.segment.length;
+      if (sg.isWordLike && end > col) return end;
+    }
+    return text.length;
+  }
+  if (!graphemeSeg) return col + 1;
+  for (const sg of graphemeSeg.segment(text)) if (sg.index > col) return sg.index;
+  return text.length;
+}
+function moveSafely(dir, byWord) {
+  const { selectionStart: a, selectionEnd: b } = editor;
+  // Any Arabic or Urdu in the script: Qalam moves the cursor on every line (moving into or
+  // out of such a line can freeze too). Scripts without any keep Safari's own movement.
+  if (!RTL_ANY.test(editor.value)) return false;
+  const info = lineInfo(dir < 0 ? a : b);
+  if (a !== b) {
+    const p = dir < 0 ? a : b; // a selection collapses to its start (Left) or end (Right)
+    editor.setSelectionRange(p, p);
+    return true;
+  }
+  const col = a - info.start;
+  let pos;
+  if (dir > 0) {
+    const c = stepForward(info.text, col, byWord);
+    pos = c < 0 ? Math.min(editor.value.length, info.end + 1) : info.start + c;
+  } else {
+    const c = stepBack(info.text, col, byWord);
+    pos = c < 0 ? Math.max(0, info.start - 1) : info.start + c;
+  }
+  editor.setSelectionRange(pos, pos);
+  return true;
+}
+
 function wrapSelection(marker) {
   const { selectionStart: a, selectionEnd: b, value } = editor;
   const sel = value.slice(a, b);
@@ -1207,6 +1338,10 @@ onEditor('keydown', (e) => {
       acceptSuggestion(state.sugs[state.sugIdx]);
       return;
     }
+  }
+  if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.shiftKey && !mod && moveSafely(e.key === 'ArrowLeft' ? -1 : 1, e.altKey)) {
+    e.preventDefault();
+    return;
   }
   if (e.key === 'Tab' && !mod && !e.altKey) {
     e.preventDefault();
@@ -1709,7 +1844,7 @@ function setSidebar(open) {
 }
 $('#sidebarBtn').addEventListener('click', () => setSidebar(app.dataset.sidebar !== 'open'));
 $('#scrim').addEventListener('click', () => setSidebar(false));
-$('#newScriptBtn').addEventListener('click', () => createScript('', { focus: true }));
+$('#newScriptBtn').addEventListener('click', () => newScript({ focus: true }));
 $('#newFolderBtn').addEventListener('click', () => newFolder());
 $('#settingsBtn').addEventListener('click', () => openSettings());
 $('#search').addEventListener('input', (e) => {
@@ -2515,7 +2650,7 @@ function openTitlePage() {
     const multi = key === 'contact';
     const input = multi
       ? h('textarea', { class: 'field', rows: '3', placeholder: 'Email, phone', style: 'resize:none;font:inherit' })
-      : h('input', { class: 'field', placeholder: key === 'source' ? 'Based on…' : key === 'draft date' ? new Date().toLocaleDateString([], { month: 'long', year: 'numeric' }) : '' });
+      : h('input', { class: 'field', placeholder: key === 'source' ? 'Based on…' : key === 'draft date' ? draftDate() : '' });
     input.value = val;
     inputs[key] = input;
     grp.append(h('label', { class: 'item' }, h('span', { class: 'field-label', text: label }), input));
@@ -2576,12 +2711,12 @@ function openHelp() {
       ${row('Acts and outline', '<code># Act One</code> and <code>= summary</code> show in the Navigator only.')}
       ${row('New page', '<code>===</code> on its own line.')}
       ${row('Force an element', '<code>!</code> action, <code>@</code> character, <code>.</code> scene heading')}
-      ${row('Title page', 'More › Title Page, or type <code>Title:</code>, <code>Author:</code> at the very top.')}
+      ${row('Title page', 'New scripts start with one: type the title, then press Return to start writing. Tab moves between its lines. Change it any time at the top, or in More › Title Page.')}
     </table></div>
     <div class="group-label">Predictive text</div>
     <div class="group"><div class="item"><span class="grow">As you type, Qalam suggests character names (in any case: “Am” → Amina), names in the middle of a sentence, locations and times of day, transitions, (V.O.) and (O.S.), and longer words you’ve already used. On iPad, tap a suggestion in the bar above the keyboard. Prefer Safari’s own predictive text? Turn off Color-code elements in Settings.</span></div></div>
     <div class="group-label">Arabic and Urdu</div>
-    <div class="group"><div class="item"><span class="grow">Type Arabic or Urdu anywhere. Each line runs right to left on its own, in the editor, the pages and the PDF. Arabic script has no capitals, so start a character name with <code>@</code>: <code>@أمينة</code></span></div></div>
+    <div class="group"><div class="item"><span class="grow">Type Arabic or Urdu anywhere. Each line runs right to left on its own, in the editor, the pages and the PDF. Arabic script has no capitals, so start a character name with <code>@</code>: <code>@أمينة</code>. In a script with Arabic or Urdu, the ← and → keys move back and forward through the text in reading order.</span></div></div>
     <div class="group-label">Keys</div>
     <div class="group"><table class="cheat">
       ${row(k('Tab'), 'Accept the grey suggestion. Otherwise change element: empty line → character → INT. → EXT.; under a name, add a (parenthetical).')}
@@ -2846,7 +2981,7 @@ async function init() {
   const id = await db.getMeta('currentId', null);
   const target = state.scripts.get(id) && !state.scripts.get(id).deletedAt ? id : (aliveScripts()[0] || {}).id;
   if (target) await openScript(target, { focus: !isTouch });
-  else await createScript('');
+  else await newScript();
   const savedPreview = await db.getMeta('preview', null);
   if ((savedPreview === true && window.innerWidth >= 1000) || (savedPreview === null && window.innerWidth >= 1400)) setPreview(true, { remember: false });
   renderList();
